@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { namespacedToolName, type CodexAssistantContentPart, type CodexContentPart, type CodexMessage, type CodexParsedRequest } from "../../types";
-import { isOnePixelPngDataUrl, isReadableCompactionSummaryText } from "../../responses/compaction";
+import { isOnePixelPngDataUrl, isReadableCompactionSummaryText, OPAQUE_COMPACTION_NOTE } from "../../responses/compaction";
 import { CHATGPT_WEB_PLATFORM_RESERVE_TOKENS } from "../../chatgpt-web-models";
 import { estimateTokens } from "../../lib/token-estimate";
 import { CHATGPT_WEB_LUNA_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
@@ -23,10 +23,14 @@ export interface CompiledChatGptWebPrompt {
   multipart?: ChatGptWebMultipartPrompt;
   /** Oldest history items removed by native-style compaction fit recovery; absent on normal turns. */
   trimmedCompactionMessages?: number;
+  /** Oldest retained-history items removed so a resumed Luna turn fits its transport budget. */
+  trimmedResumeMessages?: number;
 }
 
 export interface CompileChatGptWebPromptOptions {
   captureLunaCheckpoint?: boolean;
+  /** True when a rolling checkpoint already replaced completed Luna history; never trim those turns. */
+  lunaCheckpointApplied?: boolean;
   experimentalMultipartParts?: ChatGptWebMultipartPartCount;
   /** Required binding for the connectorless native Responses tool bridge. */
   directToolBinding?: string;
@@ -536,7 +540,63 @@ export function compileChatGptWebPrompt(
   let sourceMessages = withoutSupersededModelSwitchContracts(parsed.context.messages);
   const initialMessageCount = sourceMessages.length;
   let compiled = build(sourceMessages);
-  if (!parsed._compactionRequest) return compiled;
+  if (!parsed._compactionRequest) {
+    // A resumed Luna chat with no rolling checkpoint can carry Codex retained
+    // history (post-compaction user messages plus images) far beyond Luna's
+    // browser transport ceiling. Codex then prompts to compact again, but
+    // compaction cannot shrink retained history below that ceiling, so the
+    // bridge trims oldest retained history itself. Checkpoint-applied turns
+    // already carry bounded history and are left untouched, as are Sol modes.
+    if (parsed.modelId !== CHATGPT_WEB_LUNA_MODEL_ID || options?.lunaCheckpointApplied) {
+      return compiled;
+    }
+    const estimatedResumeInputTokens = (candidate: CompiledChatGptWebPrompt): number => (
+      CHATGPT_WEB_PLATFORM_RESERVE_TOKENS
+      + estimateTokens(candidate.text, parsed.modelId)
+      + candidate.images.reduce(
+        (total, image) => total + (image.detail === "original" ? 8_192 : 4_096),
+        0,
+      )
+    );
+    if (estimatedResumeInputTokens(compiled) <= CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET) {
+      return compiled;
+    }
+    const latestUserIndex = sourceMessages.reduce(
+      (latest, message, index) => message.role === "user" ? index : latest,
+      -1,
+    );
+    const isProtected = (message: CodexMessage, index: number): boolean => {
+      if (index >= latestUserIndex && latestUserIndex >= 0) return true;
+      if (message.role === "developer") return true;
+      const text = plainMessageText(message);
+      if (text === undefined) return false;
+      if (isReadableCompactionSummaryText(text)) return true;
+      const plain: string = text;
+      return plain.trim() === OPAQUE_COMPACTION_NOTE
+        || plain.trimStart().startsWith("<environment_context>");
+    };
+    let entries = sourceMessages.map((message, index) => ({ message, index }));
+    let trimmedResumeMessages = 0;
+    const buildTrimmed = (): CompiledChatGptWebPrompt => {
+      const marker: CodexMessage = {
+        role: "user",
+        content: `[AsterBridge resume note: the oldest ${trimmedResumeMessages} retained history message(s) were omitted because they exceeded the Luna browser transport budget. The compaction summary and latest request below are preserved; earlier retained messages and their images are unavailable.]`,
+        timestamp: entries[0]?.message.timestamp ?? 0,
+      };
+      return build([marker, ...entries.map(entry => entry.message)]);
+    };
+    while (estimatedResumeInputTokens(compiled) > CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET) {
+      const dropAt = entries.findIndex(entry => !isProtected(entry.message, entry.index));
+      if (dropAt < 0) break;
+      entries = entries.filter((_entry, index) => index !== dropAt);
+      trimmedResumeMessages += 1;
+      compiled = buildTrimmed();
+    }
+    // If the protected payload alone still exceeds the ceiling, return the
+    // trimmed prompt and let the browser-worker's measured-budget assertion
+    // fail closed before anything is submitted.
+    return trimmedResumeMessages > 0 ? { ...compiled, trimmedResumeMessages } : compiled;
+  }
 
   // Multipart compaction uses the same per-message staging limits as ordinary Bigger Context
   // turns. Applying the legacy single-message byte cap here would silently discard context that
