@@ -7,7 +7,7 @@ import { CHATGPT_STOPPED_THINKING_LABELS, isChatGptStoppedThinkingLabel } from "
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
 import { compileChatGptWebPrompt } from "../src/adapters/chatgpt-web/prompt";
 import { CHATGPT_CONNECTOR_NAME, DEV_CHATGPT_CONNECTOR_NAME, defaultChromeExecutable, legacyChatGptConnectorMigrationMessage } from "../src/config";
-import { parseChatGptEffortSliderState } from "../src/chatgpt-session";
+import { parseChatGptEffortSliderState, resolveChatGptFileInput, scoreChatGptFileInput } from "../src/chatgpt-session";
 import type { CodexParsedRequest } from "../src/types";
 
 function personalizedTemporaryChatRole(
@@ -1660,6 +1660,9 @@ test("image attachment readiness uses exact file tiles and not localized remove-
       expect(testId).toBe("send-button");
       return { or: () => send };
     },
+    locator: () => ({
+      first: () => ({ waitFor: () => new Promise<never>(() => {}) }),
+    }),
   };
   const composer = {
     locator: (selector: string) => {
@@ -1668,17 +1671,24 @@ test("image attachment readiness uses exact file tiles and not localized remove-
     },
   };
   const input = {
-    waitFor: async (state: { state: string; timeout: number }) => {
-      expect(state).toEqual({ state: "attached", timeout: 20_000 });
-      calls.push(["inputReady"]);
-    },
     setInputFiles: async (files: Array<{ name: string }>) => {
       calls.push(["setFiles", files.map(file => file.name).join(",")]);
     },
   };
   const page = {
     locator: (selector: string) => {
-      if (selector === 'input[data-testid="upload-photos-input"]') return input;
+      if (selector === 'input[type="file"]') {
+        return {
+          evaluateAll: async () => [{
+            accept: "image/*", multiple: true, id: null, name: null,
+            testId: "upload-photos-input", dataAttributes: ["data-testid"],
+          }],
+          nth: (index: number) => {
+            expect(index).toBe(0);
+            return input;
+          },
+        };
+      }
       if (selector === '[role="alert"]') {
         return { allInnerTexts: async () => [] };
       }
@@ -1696,11 +1706,38 @@ test("image attachment readiness uses exact file tiles and not localized remove-
   }]);
 
   expect(calls).toEqual([
-    ["inputReady"],
     ["setFiles", "codex-input-image-1.png"],
     ["fileTile", "codex-input-image-1.png"],
     ["sendEnabled"],
   ]);
+});
+
+test("file input resolution falls back to accept/multiple scoring without the upload testid", async () => {
+  const candidates = [
+    { accept: ".pdf,.docx", multiple: false, id: "docs", name: null, testId: null, dataAttributes: [] },
+    { accept: null, multiple: false, id: null, name: null, testId: null, dataAttributes: [] },
+    { accept: "image/*", multiple: true, id: null, name: null, testId: null, dataAttributes: ["data-composer-file-input"] },
+    { accept: "audio/*", multiple: true, id: null, name: null, testId: null, dataAttributes: [] },
+  ];
+  const files = [{ mimeType: "image/png" }, { mimeType: "image/jpeg" }];
+  expect(scoreChatGptFileInput(candidates[3]!, files)).toBe(-1);
+  expect(scoreChatGptFileInput(candidates[2]!, files))
+    .toBeGreaterThan(scoreChatGptFileInput(candidates[1]!, files));
+  let chosen = -1;
+  const page = {
+    locator: (selector: string) => {
+      expect(selector).toBe('input[type="file"]');
+      return {
+        evaluateAll: async () => candidates,
+        nth: (index: number) => { chosen = index; return { index }; },
+      };
+    },
+  };
+  const container = {
+    getByRole: () => ({ first: () => ({ click: async () => { throw new Error("menu must not open"); } }) }),
+  };
+  await resolveChatGptFileInput(page as never, container as never, files);
+  expect(chosen).toBe(2);
 });
 
 test("effort selection uses structural menu and slider indices instead of localized labels", () => {

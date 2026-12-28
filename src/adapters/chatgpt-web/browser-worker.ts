@@ -57,6 +57,8 @@ import {
   CHATGPT_USER_TURN_SELECTOR,
   chatGptComposerContainer,
   chatGptComposerSendButton,
+  chatGptWaitForAttachments,
+  resolveChatGptFileInput,
   detectChatGptAccountCapabilities,
   parseChatGptEffortSliderState,
   preferChatGptEffortSlider,
@@ -1669,6 +1671,37 @@ class ChatGptBrowserDiagnostics {
               })),
             menus: rows('[role="menu"], [role="listbox"], [data-testid="composer-intelligence-picker-content"]', 20),
             connectorRows: rows('.__menu-item[tabindex="0"]', 40),
+            fileInputs: [...document.querySelectorAll('input[type="file"]')]
+              .slice(0, 20)
+              .map(element => {
+                const input = element as HTMLInputElement;
+                const style = getComputedStyle(input);
+                const ancestors: Array<Record<string, unknown>> = [];
+                let node: Element | null = input.parentElement;
+                while (node && ancestors.length < 4) {
+                  ancestors.push({
+                    tag: node.tagName.toLowerCase(),
+                    dataAttributes: [...node.attributes]
+                      .filter(attribute => attribute.name.startsWith("data-"))
+                      .map(attribute => attribute.name).slice(0, 20),
+                  });
+                  node = node.parentElement;
+                }
+                return {
+                  accept: input.getAttribute("accept"),
+                  multiple: input.multiple,
+                  id: input.id || null,
+                  name: input.getAttribute("name"),
+                  testId: input.getAttribute("data-testid"),
+                  dataAttributes: [...input.attributes]
+                    .filter(attribute => attribute.name.startsWith("data-"))
+                    .map(attribute => attribute.name).slice(0, 20),
+                  hidden: input.hidden,
+                  display: style.display,
+                  visibility: style.visibility,
+                  ancestors,
+                };
+              }),
             overlays: rows('[role="dialog"], [role="alert"], [role="status"]', 30),
             turns: {
               user: document.querySelectorAll(userTurnSelector).length,
@@ -3477,14 +3510,10 @@ export class ChatGptBrowserWorker {
     if (files.length === 0) return;
     const composer = await this.activeComposer(page);
     const composerForm = chatGptComposerContainer(composer);
-    const input = page.locator('input[data-testid="upload-photos-input"]');
-    await input.waitFor({ state: "attached", timeout: 20_000 });
+    const input = await resolveChatGptFileInput(page, composerForm, files);
     await input.setInputFiles(files);
     try {
-      await Promise.all(files.map(file => (
-        composerForm.getByRole("group", { name: file.name, exact: true })
-          .waitFor({ state: "visible", timeout: 60_000 })
-      )));
+      await chatGptWaitForAttachments(composerForm, files);
     } catch {
       const alerts = (await page.locator('[role="alert"]').allInnerTexts().catch(() => []))
         .map(text => text.replace(/\s+/g, " ").trim())

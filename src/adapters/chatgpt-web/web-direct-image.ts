@@ -11,6 +11,8 @@ import {
   assertAuthenticatedChatGptPage,
   chatGptComposerContainer,
   chatGptComposerSendButton,
+  chatGptWaitForAttachments,
+  resolveChatGptFileInput,
 } from "../../chatgpt-session";
 import { ensureRoxyBrowserEndpoint } from "../../roxy-browser-host";
 import { discoverSystemBrowserEndpoint, openSystemBrowserTaskWindow } from "../../system-browser-host";
@@ -190,13 +192,9 @@ export async function generateImageViaChatGptWeb(
         mimeType: imageMimeType(path),
         buffer: readFileSync(path),
       }));
-      const input = page.locator('input[data-testid="upload-photos-input"]');
-      await input.waitFor({ state: "attached", timeout: 20_000 });
+      const input = await resolveChatGptFileInput(page, composerForm, files);
       await input.setInputFiles(files);
-      await Promise.all(files.map(file => (
-        composerForm.getByRole("group", { name: file.name, exact: true })
-          .waitFor({ state: "visible", timeout: 60_000 })
-      )));
+      await chatGptWaitForAttachments(composerForm, files);
     }
     const initialAssistantTurns = await page.locator(CHATGPT_ASSISTANT_TURN_SELECTOR).count();
     await composer.fill(prompt);
