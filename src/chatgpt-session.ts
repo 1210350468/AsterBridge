@@ -6,7 +6,25 @@ export const CHATGPT_COMPOSER_SELECTOR = [
   '[data-testid="prompt-textarea"]',
   "#prompt-textarea",
   '[contenteditable="true"][data-lexical-editor="true"]',
+  // Current ChatGPT shell: bare contenteditable textbox in a fieldset, no
+  // prompt-textarea id/testid and no Lexical marker (observed 2026-12-28).
+  '[contenteditable="true"][role="textbox"]',
 ].join(", ");
+
+/**
+ * Composer controls (Think, send, attachments, effort) live in the composer's
+ * shell element: a form in the established UI, a fieldset in the current one.
+ */
+export function chatGptComposerContainer(composer: Locator): Locator {
+  return composer.locator("xpath=ancestor::*[self::form or self::fieldset][1]");
+}
+
+/** Established UI: data-testid="send-button". Current shell: aria-label "Send". */
+export function chatGptComposerSendButton(container: Locator): Locator {
+  return container.getByTestId("send-button")
+    .or(container.getByRole("button", { name: "Send", exact: true }));
+}
+
 export const CHATGPT_COMPOSER_EFFORT_CONTROL_SELECTOR = 'button[aria-haspopup="menu"][data-tone="neutral"]';
 export const CHATGPT_HEADER_MODEL_CONTROL_SELECTOR = 'button[data-testid="model-switcher-dropdown-button"]';
 export const CHATGPT_EFFORT_CONTROL_SELECTOR = [
@@ -22,17 +40,34 @@ export const CHATGPT_EFFORT_ITEM_SELECTOR = '[role="menuitemradio"]';
 export const CHATGPT_EFFORT_SLIDER_SELECTOR = '[data-model-reasoning-effort-slider] [role="slider"]';
 export const CHATGPT_EFFORT_SLIDER_MAX_OPTIONS = 5;
 export const CHATGPT_EFFORT_SLIDER_PREFERENCE_GRACE_MS = 750;
-export const CHATGPT_STOP_BUTTON_SELECTOR = '[data-testid="stop-button"]';
-export const CHATGPT_COMPLETION_ACTION_SELECTOR = 'button[data-testid="copy-turn-action-button"]';
+export const CHATGPT_STOP_BUTTON_SELECTOR = [
+  '[data-testid="stop-button"]',
+  'button[aria-label="Stop answering"]',
+  'button[aria-label="Stop generating"]',
+].join(", ");
+// The current ChatGPT shell marks each exchange container with its turn state instead of
+// exposing a stop-button testid while generation runs.
+export const CHATGPT_GENERATION_RUNNING_SELECTOR = [
+  CHATGPT_STOP_BUTTON_SELECTOR,
+  '[data-talvt-turn-state]:not([data-talvt-turn-state="complete"])',
+].join(", ");
+export const CHATGPT_COMPLETION_ACTION_SELECTOR = [
+  'button[data-testid="copy-turn-action-button"]',
+  'button[aria-label="Copy"]',
+].join(", ");
 export const CHATGPT_ASSISTANT_TURN_SELECTOR = [
   '[data-testid^="conversation-turn-"][data-turn="assistant"]',
   '[data-testid^="conversation-turn-"][data-message-author-role="assistant"]',
   '[data-testid^="conversation-turn-"]:has([data-message-author-role="assistant"])',
+  // Current shell: the exchange container carries the turn state and contains both the
+  // assistant response and its completed-turn action row.
+  '[data-talvt-turn-state]:has([data-chatgpt-assistant-response])',
 ].join(", ");
 export const CHATGPT_USER_TURN_SELECTOR = [
   '[data-testid^="conversation-turn-"][data-turn="user"]',
   '[data-testid^="conversation-turn-"][data-message-author-role="user"]',
   '[data-testid^="conversation-turn-"]:has([data-message-author-role="user"])',
+  '[data-accepted-prompt-id]',
 ].join(", ");
 
 export interface ChatGptEffortSliderState {
@@ -121,7 +156,7 @@ export async function detectChatGptAccountCapabilities(
 ): Promise<ChatGptWebAccountCapabilities> {
   const composers = page.locator(CHATGPT_COMPOSER_SELECTOR).filter({ visible: true });
   const composer = composers.last();
-  const composerForm = composer.locator("xpath=ancestor::form[1]");
+  const composerForm = chatGptComposerContainer(composer);
   const composerEffortControls = composerForm.locator(CHATGPT_COMPOSER_EFFORT_CONTROL_SELECTOR).filter({ visible: true });
   const headerModelControls = page.locator(CHATGPT_HEADER_MODEL_CONTROL_SELECTOR).filter({ visible: true });
   let effortButton: Locator | undefined;

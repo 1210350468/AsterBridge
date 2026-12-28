@@ -1405,8 +1405,13 @@ class BrowserHost {
         return {
           url: actualUrl.href,
           composer: Boolean(composer),
+          // A completed Temporary Chat turn leaves the surface on its conversation URL
+          // (/c/<id>?temporary-chat=true); that is still the authenticated temporary
+          // surface, not a sign-out.
           temporary: actualUrl.origin === expectedUrl.origin
-            && actualUrl.pathname === expectedUrl.pathname
+            && (actualUrl.pathname === expectedUrl.pathname
+              || (actualUrl.pathname.startsWith("/c/")
+                && !actualUrl.pathname.slice(3).includes("/")))
             && actualUrl.searchParams.get("temporary-chat") === "true",
           readyState: document.readyState,
         };

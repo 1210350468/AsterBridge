@@ -51,9 +51,12 @@ import {
   CHATGPT_HEADER_MODEL_CONTROL_SELECTOR,
   CHATGPT_EFFORT_MENU_SELECTOR,
   CHATGPT_EFFORT_SLIDER_SELECTOR,
+  CHATGPT_GENERATION_RUNNING_SELECTOR,
   CHATGPT_STOP_BUTTON_SELECTOR,
   CHATGPT_TEMPORARY_CHAT_URL,
   CHATGPT_USER_TURN_SELECTOR,
+  chatGptComposerContainer,
+  chatGptComposerSendButton,
   detectChatGptAccountCapabilities,
   parseChatGptEffortSliderState,
   preferChatGptEffortSlider,
@@ -2454,7 +2457,7 @@ export class ChatGptBrowserWorker {
   ): Promise<ChatGptWebModelMode> {
     const mode = resolveChatGptWebModelMode(modelId, reasoning, capabilities);
     const composer = await this.activeComposer(page);
-    const composerForm = composer.locator("xpath=ancestor::form[1]");
+    const composerForm = chatGptComposerContainer(composer);
     const composerEffortControls = composerForm
       .locator(CHATGPT_COMPOSER_EFFORT_CONTROL_SELECTOR)
       .filter({ visible: true });
@@ -2721,7 +2724,7 @@ export class ChatGptBrowserWorker {
     const [userTurnCount, assistantTurnCount, visibleStopButtonCount] = await Promise.all([
       userTurns.count(),
       responseTurns.count(),
-      page.locator(CHATGPT_STOP_BUTTON_SELECTOR).filter({ visible: true }).count(),
+      page.locator(CHATGPT_GENERATION_RUNNING_SELECTOR).filter({ visible: true }).count(),
     ]);
     return chatGptSubmissionEvidence({
       initialUserTurnCount,
@@ -2750,7 +2753,7 @@ export class ChatGptBrowserWorker {
     recoverObservation?: ChatGptObservationRecovery,
   ): Promise<ChatGptSubmissionEvidence> {
     const composer = await this.activeComposer(page);
-    const sendButton = composer.locator("xpath=ancestor::form[1]").getByTestId("send-button");
+    const sendButton = chatGptComposerSendButton(chatGptComposerContainer(composer));
     await sendButton.waitFor({ state: "visible", timeout: browserStageTimeouts.send });
     if (!await sendButton.isEnabled()) {
       throw new Error("ChatGPT send button is disabled after the complete prompt was attached");
@@ -2815,7 +2818,7 @@ export class ChatGptBrowserWorker {
       }
       if (snapshot.stoppedThinkingVisible) throw chatGptStoppedThinkingError();
       if (snapshot.responsePresent) recoveryAttempts = 0;
-      const running = await activePage.locator(CHATGPT_STOP_BUTTON_SELECTOR).last().isVisible().catch(() => false);
+      const running = await activePage.locator(CHATGPT_GENERATION_RUNNING_SELECTOR).last().isVisible().catch(() => false);
       const domError = domHealthTracker.update({
         responsePresent: snapshot.responsePresent,
         running,
@@ -2861,17 +2864,22 @@ export class ChatGptBrowserWorker {
 
   private async attachedPromptText(page: Page): Promise<string> {
     const composer = await this.activeComposer(page);
-    return composer.evaluate(element => {
+    return composer.evaluate((element, appName) => {
       const clone = element.cloneNode(true) as HTMLElement;
       clone.querySelectorAll(
         '[data-id^="plugin:"][data-keyword], [data-inline-selection-pill-cursor-target]',
       )
         .forEach(part => part.remove());
+      clone.querySelectorAll("[data-prompt-link-label], [data-prompt-link-href]")
+        .forEach(part => {
+          if (part.getAttribute("data-prompt-link-label") === appName
+            || (part.textContent ?? "").trim() === appName) part.remove();
+        });
       return [...clone.childNodes]
         .map(child => child.textContent ?? "")
         .join("\n")
         .trimStart();
-    }, undefined, { timeout: 20_000 });
+    }, this.config.appName, { timeout: 20_000 });
   }
 
   private async assertPromptAttached(
@@ -2897,14 +2905,18 @@ export class ChatGptBrowserWorker {
 
   private selectedConnectorControl(composer: Locator): Locator {
     return composer
-      .locator('[data-id^="plugin:"][data-keyword]')
+      .locator(
+        '[data-id^="plugin:"][data-keyword], '
+        + '[data-prompt-link-label], [data-prompt-link-href]',
+      )
       .filter({ hasText: this.config.appName, visible: true });
   }
 
   private async connectorIsSelected(composer: Locator): Promise<boolean> {
     const selected = this.selectedConnectorControl(composer);
     const keywords = await selected.evaluateAll(elements => (
-      elements.map(element => element.getAttribute("data-keyword"))
+      elements.map(element => element.getAttribute("data-keyword")
+        ?? (element.textContent ?? "").trim())
     ));
     const exactMatches = keywords.filter(keyword => keyword === this.config.appName).length;
     if (exactMatches > 1) {
@@ -2918,10 +2930,11 @@ export class ChatGptBrowserWorker {
     // plugin search, and other navigation surfaces. Connector discovery must stay scoped to the
     // currently visible composer popover or unrelated rows can be mistaken for app-catalog evidence.
     return page
-      .locator(".popover")
-      .filter({ visible: true })
-      .last()
-      .locator('.__menu-item[tabindex="0"]');
+      .locator(
+        '.popover .__menu-item[tabindex="0"], '
+        + '[data-mention-section-items] button[data-list-navigation-item]',
+      )
+      .filter({ visible: true });
   }
 
   private async connectorMentionRowTitles(menuRows: Locator): Promise<string[]> {
@@ -3079,17 +3092,22 @@ export class ChatGptBrowserWorker {
     // ChatGPT's keyboard highlight first; otherwise move the menu highlight until it does. Keep
     // focus on the composer, activate through the menu's real keyboard owner, then prove the exact
     // selected connector pill below.
-    const rowHighlighted = async () => await appResult.getAttribute("data-highlighted") !== null;
+    const rowHighlighted = async () => await appResult.getAttribute("data-highlighted") !== null
+      || await appResult.getAttribute("aria-selected") === "true";
     if (!await rowHighlighted()) {
       const visibleRowCount = await menuRows.filter({ visible: true }).count();
       for (let step = 0; step < visibleRowCount && !await rowHighlighted(); step += 1) {
         await page.keyboard.press("ArrowDown");
       }
     }
-    if (!await rowHighlighted()) {
-      throw new Error(`ChatGPT connector menu could not highlight ${JSON.stringify(this.config.appName)}`);
+    if (await rowHighlighted()) {
+      await page.keyboard.press("Enter");
+    } else {
+      // The current mention list exposes no highlight attribute; its rows are
+      // buttons, so activate the exact row directly. The selected-pill proof
+      // below still verifies the choice.
+      await appResult.click({ timeout: 10_000 });
     }
-    await page.keyboard.press("Enter");
     await captureDiagnostic?.("connector-choice-activated");
     // Selecting a connector replaces the Lexical composer subtree. Resolve the active composer
     // again instead of returning the pre-selection locator, otherwise the real turn can focus a
@@ -3458,7 +3476,7 @@ export class ChatGptBrowserWorker {
   ): Promise<void> {
     if (files.length === 0) return;
     const composer = await this.activeComposer(page);
-    const composerForm = composer.locator("xpath=ancestor::form[1]");
+    const composerForm = chatGptComposerContainer(composer);
     const input = page.locator('input[data-testid="upload-photos-input"]');
     await input.waitFor({ state: "attached", timeout: 20_000 });
     await input.setInputFiles(files);
@@ -3476,7 +3494,7 @@ export class ChatGptBrowserWorker {
         + (alerts.length > 0 ? `: ${alerts.join(" | ")}` : ""),
       );
     }
-    const send = composerForm.getByTestId("send-button");
+    const send = chatGptComposerSendButton(composerForm);
     const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
       if (await send.isEnabled().catch(() => false)) return;
@@ -3539,8 +3557,8 @@ export class ChatGptBrowserWorker {
       // render a completed commentary Markdown root immediately before that live status container.
       // Final-answer Markdown follows the live status instead, so DOM order remains the semantic
       // boundary without relying on localized labels such as "Pro thinking".
-      const allMarkdownRoots = [...root.querySelectorAll<HTMLElement>(".markdown")]
-        .filter(candidate => !candidate.parentElement?.closest(".markdown"))
+      const allMarkdownRoots = [...root.querySelectorAll<HTMLElement>(".markdown, [data-markdown-text-style]")]
+        .filter(candidate => !candidate.parentElement?.closest(".markdown, [data-markdown-text-style]"))
         .filter(renderedInDom);
       const streamingStatusContainers = [...root.querySelectorAll<HTMLElement>("[data-streaming-response-status]")]
         .filter(renderedInDom);
@@ -4367,8 +4385,8 @@ export class ChatGptBrowserWorker {
           await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
           continue;
         }
-        const stop = page.locator(CHATGPT_STOP_BUTTON_SELECTOR).last();
-        const running = await stop.isVisible().catch(() => false);
+        const running = await page.locator(CHATGPT_GENERATION_RUNNING_SELECTOR)
+          .last().isVisible().catch(() => false);
         if (running) sawRunning = true;
         if (snapshot.responsePresent) {
           if (!capturedResponse) {

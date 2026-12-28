@@ -9,6 +9,8 @@ import {
   CHATGPT_COMPOSER_SELECTOR,
   CHATGPT_STOP_BUTTON_SELECTOR,
   assertAuthenticatedChatGptPage,
+  chatGptComposerContainer,
+  chatGptComposerSendButton,
 } from "../../chatgpt-session";
 import { ensureRoxyBrowserEndpoint } from "../../roxy-browser-host";
 import { discoverSystemBrowserEndpoint, openSystemBrowserTaskWindow } from "../../system-browser-host";
@@ -181,7 +183,7 @@ export async function generateImageViaChatGptWeb(
     const composer = page.locator(CHATGPT_COMPOSER_SELECTOR).filter({ visible: true }).first();
     await composer.waitFor({ state: "visible", timeout: 30_000 });
     await assertAuthenticatedChatGptPage(page);
-    const composerForm = composer.locator("xpath=ancestor::form[1]");
+    const composerForm = chatGptComposerContainer(composer);
     if (referencePaths.length > 0) {
       const files = referencePaths.map(path => ({
         name: path.split(/[\\/]/).at(-1) || "reference.png",
@@ -198,7 +200,7 @@ export async function generateImageViaChatGptWeb(
     }
     const initialAssistantTurns = await page.locator(CHATGPT_ASSISTANT_TURN_SELECTOR).count();
     await composer.fill(prompt);
-    const send = composerForm.getByTestId("send-button");
+    const send = chatGptComposerSendButton(composerForm);
     await send.waitFor({ state: "visible", timeout: 30_000 });
     const readyDeadline = Date.now() + 60_000;
     while (!await send.isEnabled().catch(() => false)) {

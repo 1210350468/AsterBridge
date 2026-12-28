@@ -34,8 +34,7 @@ test("browser turn orchestration retains owned prompt insertion and semantic sub
   expect(runBrowserTurn).toContain("this.sendAttachedPrompt(");
   expect(runBrowserTurn).toContain("submissionBaseline,");
   expect(runBrowserTurn).toContain("recoverLauncherObservation,");
-  expect(sendAttachedPrompt).toContain('.locator("xpath=ancestor::form[1]")');
-  expect(sendAttachedPrompt).toContain('.getByTestId("send-button")');
+  expect(sendAttachedPrompt).toContain("chatGptComposerSendButton(chatGptComposerContainer(composer))");
   expect(sendAttachedPrompt).toContain('await sendButton.press("Enter")');
   expect(sendAttachedPrompt).toContain("return await this.waitForSubmissionAccepted(");
   expect(runBrowserTurn).not.toContain("userTurns.nth(initialUserTurnCount).waitFor");
@@ -101,7 +100,10 @@ test("an accepted send survives one stalled observation without pressing Send tw
     press: async () => { sendPresses += 1; },
   };
   worker.activeComposer = async () => ({
-    locator: () => ({ getByTestId: () => sendButton }),
+    locator: () => ({
+      getByTestId: () => ({ or: () => sendButton }),
+      getByRole: () => sendButton,
+    }),
   });
   let observations = 0;
   worker.currentSubmissionEvidence = async () => {
@@ -1168,25 +1170,19 @@ test("caret re-anchor fails closed when the live composer cannot be anchored", a
 
 test("connector mention rows stay scoped to the visible composer popover", () => {
   const rows = { scoped: true };
-  const nested = {
-    locator: (selector: string) => {
-      expect(selector).toBe('.__menu-item[tabindex="0"]');
-      return rows;
-    },
-  };
-  const visible = {
-    last: () => nested,
-  };
-  const popovers = {
+  const candidates = {
     filter: (options: { visible: boolean }) => {
       expect(options).toEqual({ visible: true });
-      return visible;
+      return rows;
     },
   };
   const page = {
     locator: (selector: string) => {
-      expect(selector).toBe(".popover");
-      return popovers;
+      expect(selector).toBe(
+        '.popover .__menu-item[tabindex="0"], '
+        + '[data-mention-section-items] button[data-list-navigation-item]',
+      );
+      return candidates;
     },
   };
   const connectorMentionRows = (ChatGptBrowserWorker.prototype as unknown as {
@@ -1647,6 +1643,10 @@ test("image attachment readiness uses exact file tiles and not localized remove-
   };
   const composerForm = {
     getByRole: (role: string, options: { name: string; exact: boolean }) => {
+      if (role === "button") {
+        expect(options).toEqual({ name: "Send", exact: true });
+        return send;
+      }
       expect(role).toBe("group");
       expect(options).toEqual({ name: "codex-input-image-1.png", exact: true });
       return {
@@ -1658,12 +1658,12 @@ test("image attachment readiness uses exact file tiles and not localized remove-
     },
     getByTestId: (testId: string) => {
       expect(testId).toBe("send-button");
-      return send;
+      return { or: () => send };
     },
   };
   const composer = {
     locator: (selector: string) => {
-      expect(selector).toBe("xpath=ancestor::form[1]");
+      expect(selector).toBe("xpath=ancestor::*[self::form or self::fieldset][1]");
       return composerForm;
     },
   };
@@ -2533,7 +2533,7 @@ test("visible DOM trace emits one complete commentary paragraph before the next 
 
 test("response DOM separates streaming commentary from the final Markdown answer", () => {
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
-  expect(workerSource).toContain('const allMarkdownRoots = [...root.querySelectorAll<HTMLElement>(".markdown")]');
+  expect(workerSource).toContain('const allMarkdownRoots = [...root.querySelectorAll<HTMLElement>(".markdown, [data-markdown-text-style]")]');
   expect(workerSource).toContain("const commentaryRoots = allMarkdownRoots.filter");
   expect(workerSource).toContain('candidate.closest("[data-streaming-response-status]") !== null');
   expect(workerSource).toContain("const streamingStatusContainers = [...root.querySelectorAll<HTMLElement>");
