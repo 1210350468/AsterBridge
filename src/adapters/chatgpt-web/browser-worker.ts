@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
 import {
@@ -18,6 +18,15 @@ import { estimateTokens } from "../../lib/token-estimate";
 import { CHATGPT_STOPPED_THINKING_LABELS } from "./ui-labels";
 import { parseDataUrl } from "../image";
 import { ChatGptMarkdownBuffer, type ChatGptMarkdownSegment } from "./markdown";
+import {
+  appendChatGptCapturedFiles,
+  CHATGPT_FILE_CAPTURE_MAX_BYTES,
+  sanitizeChatGptCaptureFilename,
+  selectChatGptDownloadCandidates,
+  type ChatGptCapturedFile,
+  type ChatGptDownloadCandidate,
+  type ChatGptDownloadCandidateDescriptor,
+} from "./file-capture";
 import {
   CHATGPT_WEB_LUNA_MODEL_ID,
   CHATGPT_WEB_MODEL_ID,
@@ -983,6 +992,60 @@ export function resolveChatGptWebMultipartStagingMode(
   );
 }
 
+/**
+ * Fallback for narrow viewports where ChatGPT collapses the Think toggle
+ * into the "Select ChatGPT model" menu. Returns false when no usable Think
+ * entry exists there. Markup is unproven live; state is read from
+ * aria-pressed/aria-checked/aria-selected when present.
+ */
+export async function setChatGptThinkModeViaModelMenu(
+  composerForm: Locator,
+  enabled: boolean,
+): Promise<boolean> {
+  try {
+    const page = composerForm.page();
+    const selector = composerForm
+      .getByRole("button", { name: /select chatgpt model/i })
+      .filter({ visible: true });
+    if (await selector.count() !== 1) return false;
+    await selector.first().click({ timeout: 5_000 });
+    const deadline = Date.now() + 5_000;
+    let item: Locator | undefined;
+    while (Date.now() < deadline && !item) {
+      for (const role of ["menuitemcheckbox", "menuitemradio", "menuitem", "button"] as const) {
+        const candidate = page.getByRole(role, { name: /^think$/i }).filter({ visible: true });
+        if (await candidate.count() === 1) { item = candidate.first(); break; }
+      }
+      if (!item) await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
+    }
+    if (!item) {
+      await page.keyboard.press("Escape").catch(() => {});
+      return false;
+    }
+    const stateOf = async (): Promise<string | null> =>
+      await item!.getAttribute("aria-pressed")
+      ?? await item!.getAttribute("aria-checked")
+      ?? await item!.getAttribute("aria-selected");
+    const target = enabled ? "true" : "false";
+    let state = await stateOf();
+    if (state !== target) {
+      await item.click({ timeout: 5_000 });
+      const clickDeadline = Date.now() + 3_000;
+      while (Date.now() < clickDeadline) {
+        state = await stateOf().catch(() => null);
+        if (state === target) break;
+        await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
+      }
+    }
+    await page.keyboard.press("Escape").catch(() => {});
+    // No semantic state exposed: a click on the Think entry is the best
+    // available evidence; with state, require it to match.
+    return state === null || state === target;
+  } catch {
+    return false;
+  }
+}
+
 export async function setChatGptThinkMode(
   composerForm: Locator,
   enabled: boolean,
@@ -993,7 +1056,19 @@ export async function setChatGptThinkMode(
     .filter({ visible: true });
   const count = await controls.count();
   if (count === 0) {
-    if (enabled) throw new Error("ChatGPT Think control is not available on this Luna-only account");
+    // Narrow viewports collapse the inline Think toggle into the model
+    // selector menu; try there before giving up.
+    if (await setChatGptThinkModeViaModelMenu(composerForm, enabled)) {
+      await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+      return;
+    }
+    if (enabled) {
+      throw new Error(
+        "ChatGPT Think control is not available on this Luna-only account "
+        + "(no inline Think button and no Think entry in the model selector menu; "
+        + "a narrow browser viewport can collapse it)",
+      );
+    }
     await captureDiagnostic?.("luna-default-confirmed");
     return;
   }
@@ -3532,6 +3607,100 @@ export class ChatGptBrowserWorker {
     throw new Error("ChatGPT accepted the prompt attachments but did not make the message ready to send");
   }
 
+  /**
+   * Download files ChatGPT generated inside the Temporary Chat before the
+   * surface is discarded. Best-effort: failures are reported in the returned
+   * Markdown instead of failing the completed turn. Diagnostics carry only
+   * element shape and href path patterns, never query tokens or cookies.
+   */
+  private async captureGeneratedFiles(
+    page: Page,
+    responseTurn: Locator,
+    traceId: string,
+  ): Promise<ChatGptCapturedFile[]> {
+    let descriptors: ChatGptDownloadCandidateDescriptor[];
+    try {
+      descriptors = await responseTurn.evaluate((root: Element) => {
+        const elements = Array.from(root.querySelectorAll('a, button, [role="button"]'));
+        return elements.map((element, index) => ({
+          index,
+          tag: element.tagName,
+          text: (element.textContent ?? "").trim().slice(0, 300),
+          href: element instanceof HTMLAnchorElement ? element.href : element.getAttribute("href"),
+          downloadAttr: element.getAttribute("download"),
+          ariaLabel: element.getAttribute("aria-label"),
+          title: element.getAttribute("title"),
+        }));
+      });
+    } catch {
+      return [];
+    }
+    const candidates = selectChatGptDownloadCandidates(descriptors);
+    if (candidates.length === 0) return [];
+    console.info(
+      `[chatgpt-web] browser turn ${traceId} file capture candidates=${JSON.stringify(candidates.map(candidate => candidate.diagnostic))}`,
+    );
+    const directory = join(getConfigDir(), "downloads", traceId);
+    mkdirSync(directory, { recursive: true });
+    const captured: ChatGptCapturedFile[] = [];
+    for (const candidate of candidates) {
+      captured.push(await this.captureGeneratedFile(page, responseTurn, candidate, directory));
+    }
+    return captured;
+  }
+
+  private async captureGeneratedFile(
+    page: Page,
+    responseTurn: Locator,
+    candidate: ChatGptDownloadCandidate,
+    directory: string,
+  ): Promise<ChatGptCapturedFile> {
+    const filename = sanitizeChatGptCaptureFilename(candidate.filename);
+    let target = join(directory, filename);
+    for (let suffix = 1; existsSync(target); suffix += 1) {
+      const dot = filename.lastIndexOf(".");
+      target = join(directory, dot > 0
+        ? `${filename.slice(0, dot)}-${suffix}${filename.slice(dot)}`
+        : `${filename}-${suffix}`);
+    }
+    try {
+      // Plain same-origin links: fetch through the browser context so the
+      // authenticated session applies without exposing credentials.
+      if (candidate.href && new URL(candidate.href).host === new URL(page.url()).host) {
+        const response = await page.context().request.get(candidate.href, { timeout: 60_000 });
+        if (!response.ok()) throw new Error(`HTTP ${response.status()}`);
+        const declared = Number(response.headers()["content-length"] ?? 0);
+        if (declared > CHATGPT_FILE_CAPTURE_MAX_BYTES) {
+          throw new Error(`file exceeds ${CHATGPT_FILE_CAPTURE_MAX_BYTES} byte capture cap`);
+        }
+        const body = await response.body();
+        if (body.length > CHATGPT_FILE_CAPTURE_MAX_BYTES) {
+          throw new Error(`file exceeds ${CHATGPT_FILE_CAPTURE_MAX_BYTES} byte capture cap`);
+        }
+        writeFileSync(target, body);
+        return { filename, savedPath: target, bytes: body.length };
+      }
+      // Buttons and sandbox links: click and take the browser download.
+      const element = responseTurn.locator('a, button, [role="button"]').nth(candidate.index);
+      const [download] = await Promise.all([
+        page.waitForEvent("download", { timeout: 30_000 }),
+        element.click({ timeout: 10_000 }),
+      ]);
+      await download.saveAs(target);
+      const bytes = statSync(target).size;
+      if (bytes > CHATGPT_FILE_CAPTURE_MAX_BYTES) {
+        rmSync(target, { force: true });
+        throw new Error(`file exceeds ${CHATGPT_FILE_CAPTURE_MAX_BYTES} byte capture cap`);
+      }
+      return { filename, savedPath: target, bytes };
+    } catch (error) {
+      return {
+        filename,
+        error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+      };
+    }
+  }
+
   private async responseDomSnapshot(
     responseTurn: Locator,
     presenceTimeoutMs = 10_000,
@@ -4514,6 +4683,17 @@ export class ChatGptBrowserWorker {
         await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
       }
 
+      if (!turn.compaction && !page.isClosed()) {
+        const captured = await this.captureGeneratedFiles(page, responseTurn, turn.traceId)
+          .catch(() => [] as ChatGptCapturedFile[]);
+        if (captured.length > 0) {
+          const appended = appendChatGptCapturedFiles(finalText, captured);
+          if (appended !== finalText) {
+            turn.onTextDelta(appended.slice(finalText.replace(/\s+$/, "").length));
+            finalText = appended;
+          }
+        }
+      }
       if (this.context && this.config.browserHost === "managed-chrome") {
         const state = await this.context.storageState();
         atomicWriteFile(this.config.storageStatePath, `${JSON.stringify(state)}\n`);

@@ -1848,6 +1848,40 @@ test("Think mode fails closed when Luna exposes no Think control", async () => {
     .rejects.toThrow("Think control is not available");
 });
 
+test("Think falls back to the model selector menu at narrow widths", async () => {
+  let checked = "false";
+  let selectorClicks = 0;
+  let itemClicks = 0;
+  let escapes = 0;
+  const item = {
+    getAttribute: async (name: string) => name === "aria-checked" ? checked : null,
+    click: async () => { itemClicks += 1; checked = checked === "true" ? "false" : "true"; },
+  };
+  const page = {
+    getByRole: (role: string) => ({
+      filter: () => role === "menuitemcheckbox"
+        ? { count: async () => 1, first: () => item }
+        : { count: async () => 0, first: () => item },
+    }),
+    keyboard: { press: async () => { escapes += 1; } },
+  };
+  const container = {
+    page: () => page,
+    getByRole: (_role: string, options: { name: unknown }) => ({
+      filter: () => String(options.name).includes("Select ChatGPT model") || options.name instanceof RegExp
+        ? { count: async () => 1, first: () => ({ click: async () => { selectorClicks += 1; } }) }
+        : { count: async () => 0, first: () => item },
+    }),
+  };
+  const checkpoints: string[] = [];
+  await setChatGptThinkMode(container as never, true, async checkpoint => { checkpoints.push(checkpoint); });
+  expect(checked).toBe("true");
+  expect(selectorClicks).toBe(1);
+  expect(itemClicks).toBe(1);
+  expect(escapes).toBe(1);
+  expect(checkpoints).toEqual(["think-enabled"]);
+});
+
 test("effort selection handles the known ChatGPT rate-limit dialog before keyboard activation", () => {
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
   const selectionStart = workerSource.indexOf("private async selectModelAndEffort");

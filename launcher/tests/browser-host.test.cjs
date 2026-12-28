@@ -246,8 +246,43 @@ test("hidden turn tabs retain an operational viewport without revealing the brow
 
   assert.deepEqual(events, [
     ["home", false],
-    ["bounds", { x: 0, y: 0, width: 1120, height: 720 }],
+    ["bounds", { x: 0, y: 0, width: 1440, height: 900 }],
     ["visible", false],
+  ]);
+});
+
+test("visible turn tabs keep a minimum desktop viewport in a narrow window", () => {
+  const events = [];
+  const tab = {
+    id: "tab-narrow-viewport",
+    view: {
+      setBounds: bounds => events.push(["bounds", bounds]),
+      setVisible: visible => events.push(["visible", visible]),
+    },
+  };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    visible: true,
+    surfaceActive: true,
+    boundsReady: true,
+    // 868x642 collapsed ChatGPT's Think toggle into the model selector.
+    bounds: { x: 0, y: 0, width: 868, height: 642 },
+    selectedTabId: tab.id,
+    turnTabs: new Map([[tab.id, tab]]),
+    authView: null,
+    window: {
+      getContentSize: () => [868, 642],
+      isMinimized: () => false,
+      isVisible: () => true,
+    },
+    view: { setVisible: visible => events.push(["home", visible]) },
+  });
+
+  BrowserHost.prototype.syncViewVisibility.call(fixture);
+
+  assert.deepEqual(events, [
+    ["home", false],
+    ["bounds", { x: 0, y: 0, width: 1440, height: 900 }],
+    ["visible", true],
   ]);
 });
 

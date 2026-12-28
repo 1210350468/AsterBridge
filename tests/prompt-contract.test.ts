@@ -108,6 +108,26 @@ test("Full-mode prompts route image requests through outer Codex image_gen even 
   expect(readOnly.text).not.toContain("Do not tell the user to switch to a normal ChatGPT conversation");
 });
 
+test("file delivery contract: tools in Full mode, no downloads in Browser-only", () => {
+  const token = "turn_12345678901234567890123456789012";
+  const full = compileChatGptWebPrompt(
+    request("low"),
+    { localToolsEnabled: true, solAvailable: true, proAvailable: false },
+    token,
+  );
+  expect(full.text).toContain("Never deliver files through ChatGPT-native file generation");
+  expect(full.text).toContain("Always create or modify files with the Codex Native tools");
+  expect(full.text).not.toContain("Browser-only mode cannot write files");
+
+  const browserOnly = compileChatGptWebPrompt(
+    request("low"),
+    { localToolsEnabled: false, solAvailable: true, proAvailable: false },
+  );
+  expect(browserOnly.text).toContain("Do not offer ChatGPT-native generated files or download links");
+  expect(browserOnly.text).toContain("Browser-only mode cannot write files on the user's computer");
+  expect(browserOnly.text).not.toContain("Always create or modify files with the Codex Native tools");
+});
+
 test("Pro preserves the same native Codex delegation contract as Extra High", () => {
   const token = "turn_12345678901234567890123456789012";
   const capabilities = { localToolsEnabled: true, solAvailable: true, extraHighAvailable: true, proAvailable: true };

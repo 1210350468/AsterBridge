@@ -25,6 +25,10 @@ const MAX_BROWSER_VIEW_DIMENSION = 16_384;
 const MAX_BROWSER_TABS = 5;
 const HIDDEN_TURN_VIEWPORT = Object.freeze({ width: 1440, height: 900 });
 const MIN_USABLE_BROWSER_BOUNDS = Object.freeze({ width: 640, height: 400 });
+// Below roughly this width ChatGPT's composer collapses controls (e.g. the
+// Think toggle moves into the model selector), so turn tabs never run in a
+// narrower viewport even when the launcher window itself is narrow.
+const MIN_TURN_VIEWPORT = Object.freeze({ width: 1280, height: 720 });
 // These are lease/initialization guards only. They do not limit a live ChatGPT turn: active turns
 // stay alive as long as the helper keeps heartbeating. They only reclaim a blank surface or a turn
 // whose helper disappeared without delivering the normal /v1/turn/end event.
@@ -254,6 +258,7 @@ class BrowserHost {
     this.bindShellZoomShortcuts(this.window.webContents);
     this.bindShellZoomShortcuts(this.view.webContents);
     this.bindChatGptBackendRecovery();
+    this.bindDownloadCapture();
     this.bindWebContents();
     this.initializationReady = this.view.webContents.loadURL(IDLE_BROWSER_URL).then(async () => {
       await this.markOwnedSurface();
@@ -644,6 +649,46 @@ class BrowserHost {
     await this.waitForAuthenticated(60_000);
   }
 
+  // Files ChatGPT generates in a Temporary Chat must not die with the
+  // surface or block on a save dialog. Save partition downloads under the
+  // AsterBridge home; the worker's own capture reports the per-trace path,
+  // this is the safety net when a download starts without it.
+  bindDownloadCapture() {
+    const session = this.view.webContents.session;
+    if (this.downloadCaptureBound) return;
+    this.downloadCaptureBound = true;
+    session.on("will-download", (_event, item) => {
+      try {
+        const home = process.env.CODEX_CHATGPT_WEB_HOME?.trim()
+          || path.join(require("node:os").homedir(), ".codex-chatgpt-web");
+        const directory = path.join(home, "downloads", "incoming");
+        fs.mkdirSync(directory, { recursive: true });
+        const rawName = path.basename(item.getFilename() || "chatgpt-download");
+        const safeName = rawName.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").slice(0, 180)
+          || "chatgpt-download";
+        let target = path.join(directory, safeName);
+        for (let suffix = 1; fs.existsSync(target); suffix += 1) {
+          const dot = safeName.lastIndexOf(".");
+          target = path.join(directory, dot > 0
+            ? `${safeName.slice(0, dot)}-${suffix}${safeName.slice(dot)}`
+            : `${safeName}-${suffix}`);
+        }
+        item.setSavePath(target);
+        item.once("done", (_doneEvent, state) => {
+          this.logger.info("browser.download_captured", {
+            state,
+            filename: safeName,
+            bytes: item.getReceivedBytes?.() ?? null,
+          });
+        });
+      } catch (error) {
+        this.logger.warn("browser.download_capture_failed", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+  }
+
   bindChatGptBackendRecovery() {
     this.view.webContents.session.webRequest.onCompleted(
       CHATGPT_BACKEND_REQUEST_FILTER,
@@ -895,8 +940,13 @@ class BrowserHost {
       const tabVisible = visible && !this.authView && selected?.id === tab.id;
       // A turn that is not on screen (window minimized, hidden to tray, or
       // another tab selected) keeps a desktop-sized viewport instead of
-      // collapsing with the window.
-      tab.view.setBounds(tabVisible ? this.bounds : this.hiddenTurnBounds());
+      // collapsing with the window. A visible but narrow window gets the
+      // same treatment: the view extends past the window edge (clipped)
+      // rather than letting ChatGPT collapse composer controls.
+      tab.view.setBounds(tabVisible && this.bounds.width >= MIN_TURN_VIEWPORT.width
+        && this.bounds.height >= MIN_TURN_VIEWPORT.height
+        ? this.bounds
+        : this.hiddenTurnBounds());
       tab.view.setVisible(tabVisible);
     }
     this.authView?.setVisible(visible);

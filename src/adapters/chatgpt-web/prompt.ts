@@ -440,10 +440,12 @@ export function compileChatGptWebPrompt(
     ? directToolBridge
       ? [
         ...directToolBridgePromptContract(parsed, options!.directToolBinding!),
+        "Never deliver files through ChatGPT-native file generation, code-interpreter downloads, or download links: this Temporary Chat is discarded after the turn and only your Markdown answer returns to Codex, so such files are lost. Always create or modify files through the Responses bridge tools on the user's computer so Codex can return them; if you already generated a file inside ChatGPT, recreate it with those tools before answering.",
         ...imageGenerationContract.map(line => line.replaceAll("call codex_tool_call with wire_name", "request the Responses bridge tool with wire_name").replaceAll("codex_tool_call ->", "Responses bridge ->")),
       ]
       : [
         "For local work required by the task, use the attached Codex Native tools directly according to their declared descriptions and schemas.",
+        "Never deliver files through ChatGPT-native file generation, code-interpreter downloads, or download links: this Temporary Chat is discarded after the turn and only your Markdown answer returns to Codex, so such files are lost. Always create or modify files with the Codex Native tools on the user's computer so Codex can return them; if you already generated a file inside ChatGPT, recreate it with those tools before answering.",
         "Do not call Codex Native tools for work that is fully answerable from the supplied context alone, such as echoing or formatting text, trivial arithmetic, or recalling prior conversation content. Honor an explicit user request not to use tools unless a higher-priority instruction or the requested operation genuinely requires one.",
         "Use actual Codex Native results as evidence for local observations and effects, and keep calling tools until the requested work is complete and verified.",
         ...imageGenerationContract,
@@ -453,6 +455,7 @@ export function compileChatGptWebPrompt(
       "Use any ChatGPT-native capabilities available in this chat—including web search, browsing, research, and other first-party tools—whenever they help complete the request. The missing local-computer bridge says nothing about whether those ChatGPT capabilities are available.",
       "The task history below already contains everything Codex collected from the user's local workspace. Treat prior local tool results as authoritative snapshots of that earlier work.",
       "Do not claim a new local inspection, command, edit, or verification unless it actually appears in the task history. If the latest request requires fresh local-computer access or a local mutation, state only that exact limitation instead of inventing success.",
+      "Do not offer ChatGPT-native generated files or download links as deliverables: this Temporary Chat is discarded after the turn and only your Markdown answer returns to Codex. If the task needs a file created, say that Browser-only mode cannot write files on the user's computer instead of offering a download.",
       "Otherwise perform the full requested research, analysis, or synthesis with every capability actually available to you; do not stop at a plan or progress report.",
     ];
   const checkpointContract = captureLunaCheckpoint
