@@ -504,7 +504,8 @@ export function createChatGptWebAdapter(
         }
       }
       if (parsed._compactionRequest) {
-        const retainedCompactionSupported = configuredCapabilities.localToolsEnabled
+        const retainedCompactionSupported = parsed.modelId !== CHATGPT_WEB_LUNA_MODEL_ID
+          && configuredCapabilities.localToolsEnabled
           && configuredCapabilities.localToolTransport !== "responses"
           && broker instanceof TurnBroker
           && (provider.chatgptWeb?.browserHost === "roxybrowser"

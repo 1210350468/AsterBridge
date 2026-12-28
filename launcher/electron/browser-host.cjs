@@ -23,7 +23,8 @@ const CHATGPT_ORIGIN = "https://chatgpt.com";
 const IDLE_BROWSER_URL = "about:blank#codex-web-gpt-browser-host";
 const MAX_BROWSER_VIEW_DIMENSION = 16_384;
 const MAX_BROWSER_TABS = 5;
-const HIDDEN_TURN_VIEWPORT = Object.freeze({ width: 800, height: 600 });
+const HIDDEN_TURN_VIEWPORT = Object.freeze({ width: 1440, height: 900 });
+const MIN_USABLE_BROWSER_BOUNDS = Object.freeze({ width: 640, height: 400 });
 // These are lease/initialization guards only. They do not limit a live ChatGPT turn: active turns
 // stay alive as long as the helper keeps heartbeating. They only reclaim a blank surface or a turn
 // whose helper disappeared without delivering the normal /v1/turn/end event.
@@ -240,10 +241,13 @@ class BrowserHost {
         nodeIntegration: false,
         sandbox: true,
         spellcheck: true,
-        backgroundThrottling: true,
+        backgroundThrottling: false,
       },
     });
     window.contentView.addChildView(this.view);
+    for (const event of ["minimize", "hide", "restore", "show"]) {
+      window.on?.(event, () => this.syncViewVisibility());
+    }
     this.view.setBounds(this.bounds);
     this.view.setVisible(false);
     this.view.webContents.setZoomFactor(this.state.zoomFactor);
@@ -836,10 +840,19 @@ class BrowserHost {
 
   setBounds(bounds, rendererZoomFactor = 1) {
     const [width, height] = this.window.getContentSize();
-    this.bounds = constrainBrowserBounds(
+    const nextBounds = constrainBrowserBounds(
       normalizeBounds(scaleBrowserBounds(bounds, rendererZoomFactor)),
       { width, height },
     );
+    // A minimized or hidden window reports degenerate bounds; keep the last
+    // usable surface size so background turns keep a real viewport.
+    if (this.boundsReady
+      && (nextBounds.width < MIN_USABLE_BROWSER_BOUNDS.width
+        || nextBounds.height < MIN_USABLE_BROWSER_BOUNDS.height)) {
+      this.syncViewVisibility();
+      return;
+    }
+    this.bounds = nextBounds;
     this.boundsReady = true;
     this.view.setBounds(this.bounds);
     this.authView?.setBounds(this.bounds);
@@ -873,11 +886,16 @@ class BrowserHost {
   }
 
   syncViewVisibility() {
-    const visible = browserViewVisible(this.visible, this.surfaceActive, this.boundsReady);
+    const windowUsable = !(this.window.isMinimized?.() || this.window.isVisible?.() === false);
+    const visible = windowUsable
+      && browserViewVisible(this.visible, this.surfaceActive, this.boundsReady);
     const selected = this.selectedTurnTab();
     this.view.setVisible(visible && !this.authView && !selected);
     for (const tab of this.turnTabs.values()) {
       const tabVisible = visible && !this.authView && selected?.id === tab.id;
+      // A turn that is not on screen (window minimized, hidden to tray, or
+      // another tab selected) keeps a desktop-sized viewport instead of
+      // collapsing with the window.
       tab.view.setBounds(tabVisible ? this.bounds : this.hiddenTurnBounds());
       tab.view.setVisible(tabVisible);
     }

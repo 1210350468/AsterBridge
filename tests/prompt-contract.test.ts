@@ -359,14 +359,27 @@ test("Web compaction preserves the newest cumulative checkpoint before trimming 
   expect(chatGptPromptJsonBytes(compiled.text)).toBeLessThanOrEqual(CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET);
 });
 
-test("Luna rejects a separate compaction prompt because continuity is already rolling", () => {
+test("Luna compaction compiles and trims oldest history to its transport budget", () => {
   const compact = request("low");
   compact.modelId = CHATGPT_WEB_LUNA_MODEL_ID;
   compact._compactionRequest = true;
-  expect(() => compileChatGptWebPrompt(
+  compact.context.systemPrompt = [];
+  compact.context.messages = [
+    { role: "user", content: `ancient-history-${"a".repeat(60_000)}`, timestamp: 1 },
+    { role: "assistant", content: [{ type: "text", text: `old-answer-${"b".repeat(60_000)}` }], timestamp: 2 },
+    { role: "user", content: "latest-user-request-preserved", timestamp: 3 },
+    { role: "user", content: "checkpoint-now", timestamp: 4 },
+  ];
+  const compiled = compileChatGptWebPrompt(
     compact,
     { localToolsEnabled: false, solAvailable: false, proAvailable: false },
-  )).toThrow("does not accept a separate compaction turn");
+  );
+  expect(compiled.trimmedCompactionMessages).toBeGreaterThan(0);
+  expect(compiled.text).not.toContain("ancient-history-");
+  expect(compiled.text).toContain("latest-user-request-preserved");
+  expect(compiled.text).toContain("checkpoint-now");
+  expect(compiled.text).toContain("earlier history items were omitted to fit this compaction request");
+  expect(chatGptPromptJsonBytes(compiled.text)).toBeLessThanOrEqual(CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET);
 });
 
 test("Web compaction fails closed when its final instruction alone exceeds the transport budget", () => {

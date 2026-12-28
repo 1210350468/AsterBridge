@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { namespacedToolName, type CodexAssistantContentPart, type CodexContentPart, type CodexMessage, type CodexParsedRequest } from "../../types";
 import { isOnePixelPngDataUrl, isReadableCompactionSummaryText } from "../../responses/compaction";
+import { CHATGPT_WEB_PLATFORM_RESERVE_TOKENS } from "../../chatgpt-web-models";
+import { estimateTokens } from "../../lib/token-estimate";
 import { CHATGPT_WEB_LUNA_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { directToolBridgePromptContract } from "./direct-tool-bridge";
 import {
@@ -160,6 +162,14 @@ export const CHATGPT_MAX_INPUT_IMAGES = 10;
  * the replacement history.
  */
 export const CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET = 110_000;
+
+/**
+ * Luna's measured browser transport budget is 28,000 estimated input tokens
+ * including the platform reserve (see input-tokens.ts). A Luna compaction
+ * turn must fit inside it with headroom for the summary, so oldest history is
+ * trimmed against this tighter ceiling instead of the generic byte budget.
+ */
+export const CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET = 27_000;
 
 export function chatGptPromptJsonBytes(text: string): number {
   return Buffer.byteLength(JSON.stringify(text), "utf8");
@@ -363,9 +373,9 @@ export function compileChatGptWebPrompt(
   if (multipartEnabled && parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID) {
     throw new Error("Bigger Context is unavailable for Luna because its accumulated browser transcript still shares one 28,000-token transport budget");
   }
-  if (parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID && parsed._compactionRequest) {
-    throw new Error("ChatGPT Luna uses rolling checkpoints and does not accept a separate compaction turn");
-  }
+  // Luna compaction is the recovery path for a resumed chat that has no
+  // rolling checkpoint; it runs as the same isolated summarization turn,
+  // trimmed to Luna's transport budget below.
   if (captureLunaCheckpoint && (parsed.modelId !== CHATGPT_WEB_LUNA_MODEL_ID || parsed._compactionRequest)) {
     throw new Error("Rolling checkpoints are supported only for normal ChatGPT Luna turns");
   }
@@ -533,8 +543,15 @@ export function compileChatGptWebPrompt(
   // the staged transport can carry.
   if (compiled.multipart) return compiled;
 
+  const isLunaCompaction = parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID;
+  const estimatedInputTokens = (): number => (
+    CHATGPT_WEB_PLATFORM_RESERVE_TOKENS
+    + estimateTokens(compiled.text, parsed.modelId)
+    + compiled.images.length * 4_096
+  );
   const exceedsCompactionBudget = (): boolean => (
     chatGptPromptJsonBytes(compiled.text) > CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET
+    || (isLunaCompaction && estimatedInputTokens() > CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET)
   );
 
   // A cumulative checkpoint can be the only surviving account of earlier work. Preserve the
