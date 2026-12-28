@@ -66,7 +66,7 @@ test("appends captured and failed files to markdown", () => {
   ]);
   expect(markdown).toContain("Done.");
   expect(markdown).toContain("Files generated in ChatGPT were captured to this computer:");
-  expect(markdown).toContain("gear.3mf` (1,234 bytes)");
+  expect(markdown).toContain("- [gear.3mf](<C:/Users/Ian/.codex-chatgpt-web/downloads/t1/gear.3mf>) (1,234 bytes)");
   expect(markdown).toContain("lost.pdf — could not be captured");
   expect(appendChatGptCapturedFiles("Done.", [])).toBe("Done.");
 });

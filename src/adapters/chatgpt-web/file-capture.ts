@@ -161,7 +161,7 @@ export function appendChatGptCapturedFiles(
 ): string {
   if (captured.length === 0) return markdown;
   const lines = captured.map(file => file.savedPath
-    ? `- \`${file.savedPath}\`${file.bytes !== undefined ? ` (${file.bytes.toLocaleString("en-US")} bytes)` : ""}`
+    ? `- [${file.filename.replace(/([\[\]])/g, "\\$1")}](<${file.savedPath.replaceAll("\\", "/")}>)${file.bytes !== undefined ? ` (${file.bytes.toLocaleString("en-US")} bytes)` : ""}`
     : `- ${file.filename} — could not be captured from the ChatGPT temporary chat${file.error ? ` (${file.error})` : ""}; recreate it with the local tools if it is still needed.`);
   const section = [
     "",

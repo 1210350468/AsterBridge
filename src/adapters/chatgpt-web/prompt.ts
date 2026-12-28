@@ -441,11 +441,13 @@ export function compileChatGptWebPrompt(
       ? [
         ...directToolBridgePromptContract(parsed, options!.directToolBinding!),
         "Never deliver files through ChatGPT-native file generation, code-interpreter downloads, or download links: this Temporary Chat is discarded after the turn and only your Markdown answer returns to Codex, so such files are lost. Always create or modify files through the Responses bridge tools on the user's computer so Codex can return them; if you already generated a file inside ChatGPT, recreate it with those tools before answering.",
+        "When referencing a created or modified file in the final answer, always format it as a Markdown link with its absolute path using forward slashes, e.g. [226_tooth_gear.3mf](C:/Users/Ian/Documents/ChatGPT/pet/226_tooth_gear.3mf), so Codex renders a working download/open link. Never present a deliverable file as only a bold filename or a bare Windows path.",
         ...imageGenerationContract.map(line => line.replaceAll("call codex_tool_call with wire_name", "request the Responses bridge tool with wire_name").replaceAll("codex_tool_call ->", "Responses bridge ->")),
       ]
       : [
         "For local work required by the task, use the attached Codex Native tools directly according to their declared descriptions and schemas.",
         "Never deliver files through ChatGPT-native file generation, code-interpreter downloads, or download links: this Temporary Chat is discarded after the turn and only your Markdown answer returns to Codex, so such files are lost. Always create or modify files with the Codex Native tools on the user's computer so Codex can return them; if you already generated a file inside ChatGPT, recreate it with those tools before answering.",
+        "When referencing a created or modified file in the final answer, always format it as a Markdown link with its absolute path using forward slashes, e.g. [226_tooth_gear.3mf](C:/Users/Ian/Documents/ChatGPT/pet/226_tooth_gear.3mf), so Codex renders a working download/open link. Never present a deliverable file as only a bold filename or a bare Windows path.",
         "Do not call Codex Native tools for work that is fully answerable from the supplied context alone, such as echoing or formatting text, trivial arithmetic, or recalling prior conversation content. Honor an explicit user request not to use tools unless a higher-priority instruction or the requested operation genuinely requires one.",
         "Use actual Codex Native results as evidence for local observations and effects, and keep calling tools until the requested work is complete and verified.",
         ...imageGenerationContract,

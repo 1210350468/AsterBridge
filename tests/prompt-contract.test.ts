@@ -117,6 +117,9 @@ test("file delivery contract: tools in Full mode, no downloads in Browser-only",
   );
   expect(full.text).toContain("Never deliver files through ChatGPT-native file generation");
   expect(full.text).toContain("Always create or modify files with the Codex Native tools");
+  expect(full.text).toContain("always format it as a Markdown link with its absolute path using forward slashes");
+  expect(full.text).toContain("[226_tooth_gear.3mf](C:/Users/Ian/Documents/ChatGPT/pet/226_tooth_gear.3mf)");
+  expect(full.text).toContain("Never present a deliverable file as only a bold filename or a bare Windows path");
   expect(full.text).not.toContain("Browser-only mode cannot write files");
 
   const browserOnly = compileChatGptWebPrompt(
@@ -126,6 +129,7 @@ test("file delivery contract: tools in Full mode, no downloads in Browser-only",
   expect(browserOnly.text).toContain("Do not offer ChatGPT-native generated files or download links");
   expect(browserOnly.text).toContain("Browser-only mode cannot write files on the user's computer");
   expect(browserOnly.text).not.toContain("Always create or modify files with the Codex Native tools");
+  expect(browserOnly.text).not.toContain("Markdown link with its absolute path");
 });
 
 test("Pro preserves the same native Codex delegation contract as Extra High", () => {
