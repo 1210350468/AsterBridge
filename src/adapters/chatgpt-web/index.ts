@@ -288,6 +288,7 @@ export function createChatGptWebAdapter(
         onReasoningSummary: (text, continuation) => trace.push({ kind: "reasoning", text, ...(continuation ? { continuation: true } : {}) }),
         onCommentary: (text, continuation) => trace.push({ kind: "commentary", text, ...(continuation ? { continuation: true } : {}) }),
         onTextDelta: delta => text.push(delta),
+        ...(environment?.cwd ? { linkifyRoot: environment.cwd } : {}),
         ...(captureLunaCheckpoint ? {
           captureLunaCheckpoint: true,
           onLunaCheckpoint: captureCheckpoint,
@@ -331,6 +332,7 @@ export function createChatGptWebAdapter(
         onReasoningSummary: (text, continuation) => trace.push({ kind: "reasoning", text, ...(continuation ? { continuation: true } : {}) }),
         onCommentary: (text, continuation) => trace.push({ kind: "commentary", text, ...(continuation ? { continuation: true } : {}) }),
         onTextDelta: delta => text.push(delta),
+        ...(environment?.cwd ? { linkifyRoot: environment.cwd } : {}),
       });
       const physicalSettlement = worker.physicalSettlementFor(browserRun);
       const browser = finalizeCheckpoint(browserRun);
@@ -429,6 +431,7 @@ export function createChatGptWebAdapter(
       onReasoningSummary: (text, continuation) => trace.push({ kind: "reasoning", text, ...(continuation ? { continuation: true } : {}) }),
       onCommentary: (text, continuation) => trace.push({ kind: "commentary", text, ...(continuation ? { continuation: true } : {}) }),
       onTextDelta: delta => text.push(delta),
+      ...(environment?.cwd ? { linkifyRoot: environment.cwd } : {}),
       ...(externalProgress ? { externalProgress } : {}),
       ...(completionFence ? { completionFence } : {}),
       ...(captureLunaCheckpoint ? {

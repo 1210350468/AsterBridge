@@ -311,6 +311,7 @@ export class LauncherBrowserHelperClient {
           ...(turn.conversationKey ? { conversationKey: turn.conversationKey } : {}),
           ...(turn.compaction ? { compaction: true } : {}),
           ...(turn.captureLunaCheckpoint ? { captureLunaCheckpoint: true } : {}),
+          ...(turn.linkifyRoot ? { linkifyRoot: turn.linkifyRoot } : {}),
           ...(turn.externalProgress ? { externalProgress: true } : {}),
         },
       });

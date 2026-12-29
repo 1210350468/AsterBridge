@@ -120,6 +120,10 @@ test("file delivery contract: tools in Full mode, no downloads in Browser-only",
   expect(full.text).toContain("always format it as a Markdown link with its absolute path using forward slashes");
   expect(full.text).toContain("[226_tooth_gear.3mf](C:/Users/Ian/Documents/ChatGPT/pet/226_tooth_gear.3mf)");
   expect(full.text).toContain("Never present a deliverable file as only a bold filename or a bare Windows path");
+  expect(full.text).toContain("every local file or directory you mention");
+  expect(full.text).toContain("Never emit a local path as a code span");
+  expect(full.text).toContain("link the root directory as a Markdown link");
+  expect(full.text).toContain("repository branch URL when the remote is known");
   expect(full.text).not.toContain("Browser-only mode cannot write files");
 
   const browserOnly = compileChatGptWebPrompt(

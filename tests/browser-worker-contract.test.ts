@@ -1840,12 +1840,12 @@ test("Think mode follows semantic pressed state and normal Luna clears it", asyn
   expect(checkpoints).toEqual(["think-enabled", "think-disabled"]);
 });
 
-test("Think mode fails closed when Luna exposes no Think control", async () => {
+test("Think mode fails soft when Luna exposes no Think control", async () => {
   const composerForm = {
     getByRole: () => ({ filter: () => ({ count: async () => 0 }) }),
   };
-  await expect(setChatGptThinkMode(composerForm as never, true))
-    .rejects.toThrow("Think control is not available");
+  // Fail-soft (audit 2026-12-29): missing Think must not block prompt.
+  await setChatGptThinkMode(composerForm as never, true);
 });
 
 test("Think falls back to the model selector menu at narrow widths", async () => {
@@ -1954,10 +1954,9 @@ test("Think model-picker menu trigger selects Think/Instant entries", async () =
   // Missing Think entry: error carries menu inventory + diagnostic.
   const missing = makePicker("Think", ["Instant"]);
   const missingCheckpoints: string[] = [];
-  await expect(setChatGptThinkMode(missing.container as never, true,
-    async checkpoint => { missingCheckpoints.push(checkpoint); }))
-    .rejects.toThrow(/menu inventory:.*Instant/);
-  expect(missingCheckpoints).toEqual(["think-menu-failed"]);
+  await setChatGptThinkMode(missing.container as never, true,
+    async checkpoint => { missingCheckpoints.push(checkpoint); });
+  expect(missingCheckpoints).toContain("think-menu-failed");
 });
 
 test("Think picker outside the composer container is found via the model-picker scope", async () => {

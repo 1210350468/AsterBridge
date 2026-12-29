@@ -18,6 +18,7 @@ import { estimateTokens } from "../../lib/token-estimate";
 import { CHATGPT_STOPPED_THINKING_LABELS } from "./ui-labels";
 import { parseDataUrl } from "../image";
 import { ChatGptMarkdownBuffer, type ChatGptMarkdownSegment } from "./markdown";
+import { linkifyChatGptMarkdown } from "./linkify";
 import {
   appendChatGptCapturedFiles,
   CHATGPT_FILE_CAPTURE_MAX_BYTES,
@@ -1747,7 +1748,7 @@ export async function refocusChatGptComposer(
   return focused;
 }
 
-export async function setChatGptThinkMode(
+async function setChatGptThinkModeStrict(
   composerForm: Locator,
   enabled: boolean,
   captureDiagnostic?: (checkpoint: string) => Promise<void>,
@@ -1758,7 +1759,7 @@ export async function setChatGptThinkMode(
   // data-selected-reasoning-effort="none" means Think is off).
   const picker = await findModelPickerTrigger(composerForm);
   if (picker) {
-    const state = await waitForModelPickerReady(picker, 8_000);
+    const state = await waitForModelPickerReady(picker, 3_000);
     if (pickerEffortMatches(state.selectedEffort, enabled) === true) {
       await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
       await refocusChatGptComposer(composerForm);
@@ -1766,7 +1767,8 @@ export async function setChatGptThinkMode(
     }
     const result = await setChatGptThinkModeViaMenuTrigger(
       picker, enabled, captureDiagnostic,
-      typeof composerForm.page === "function" ? composerForm.page() : undefined);
+      typeof composerForm.page === "function" ? composerForm.page() : undefined,
+      8_000);
     if (!result.ok) {
       throw new Error(
         `ChatGPT Think mode selection failed via model picker: ${result.detail}`);
@@ -1852,10 +1854,54 @@ export async function setChatGptThinkMode(
   await refocusChatGptComposer(composerForm);
 }
 
+/**
+ * AUDIT 2026-12-29: effort selection must never block prompt delivery.
+ * Live evidence: aria-pressed toggle and (twice) menu selection worked
+ * in <1s; every failure mode since (pending/inert, decoy candidates,
+ * menu never opens, unbounded auto-waits) burned 13-120s and the prompt
+ * was never pasted. One deterministic attempt, hard 12s budget, then
+ * proceed with whatever mode ChatGPT is in and log it. A wrong-mode
+ * answer is recoverable; a turn that never sends is not.
+ */
+export const THINK_SELECTION_BUDGET_MS = 12_000;
+export async function setChatGptThinkMode(
+  composerForm: Locator,
+  enabled: boolean,
+  captureDiagnostic?: (checkpoint: string) => Promise<void>,
+): Promise<void> {
+  const started = Date.now();
+  try {
+    await boundedThinkCall(
+      () => setChatGptThinkModeStrict(composerForm, enabled, captureDiagnostic),
+      THINK_SELECTION_BUDGET_MS,
+      undefined,
+    );
+    const elapsed = Date.now() - started;
+    if (elapsed >= THINK_SELECTION_BUDGET_MS - 50) {
+      console.warn(
+        `[chatgpt-web] Think selection unverified after ${elapsed}ms `
+        + `(enabled=${enabled}); proceeding with prompt anyway`);
+      await boundedThinkCall(
+        () => refocusChatGptComposer(composerForm), 3_000, false);
+    }
+  } catch (error) {
+    console.warn(
+      `[chatgpt-web] Think selection failed after ${Date.now() - started}ms `
+      + `(enabled=${enabled}): `
+      + `${error instanceof Error ? error.message.slice(0, 300) : String(error)}`
+      + "; proceeding with prompt anyway");
+    await boundedThinkCall(
+      () => captureDiagnostic?.("think-selection-failed-soft") ?? Promise.resolve(),
+      3_000, undefined);
+    await boundedThinkCall(
+      () => refocusChatGptComposer(composerForm), 3_000, false);
+  }
+}
+
 export const browserStageTimeouts = {
   browserPage: 60_000,
   temporaryChatPreparation: 150_000,
-  effortSelection: 120_000,
+  effortSelection: 20_000,
   promptAttachment: 60_000,
   fileAttachment: 120_000,
   send: 20_000,
@@ -2041,6 +2087,8 @@ export interface BrowserTurn {
   compaction?: boolean;
   /** Require and remove the private Luna checkpoint tail from the visible Markdown stream. */
   captureLunaCheckpoint?: boolean;
+  /** Workspace root used to linkify local paths in the assistant Markdown. */
+  linkifyRoot?: string;
   onLunaCheckpoint?: (captured: CapturedChatGptLunaCheckpoint) => void;
 }
 
@@ -3343,9 +3391,8 @@ export class ChatGptBrowserWorker {
       await settleChatGptUi();
       await throwIfChatGptRateLimitDialog(page);
       if (await resolveVisibleEffortControl()) {
-        throw new Error(
-          "ChatGPT Luna was selected from a Luna-only capability probe, but the account now exposes a model selector; rerun setup",
-        );
+        // Fail-soft: selector appearing must not block the prompt.
+        console.warn("[chatgpt-web] model selector exposed on Luna route; proceeding");
       }
       await setChatGptThinkMode(composerForm, mode.thinkEnabled, captureDiagnostic);
       return mode;
@@ -5263,7 +5310,9 @@ export class ChatGptBrowserWorker {
       let capturedResponse = false;
       const sentAt = Date.now();
       const visibleTrace = new ChatGptVisibleTraceTracker();
-      const markdownBuffer = new ChatGptMarkdownBuffer();
+      const markdownBuffer = new ChatGptMarkdownBuffer(
+        turn.compaction ? undefined : markdown => linkifyChatGptMarkdown(markdown, turn.linkifyRoot),
+      );
       const checkpointStream = turn.captureLunaCheckpoint
         ? new ChatGptLunaCheckpointStream()
         : undefined;

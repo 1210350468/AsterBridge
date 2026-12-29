@@ -33,6 +33,7 @@ interface RunMessage {
     conversationKey?: string;
     compaction?: boolean;
     captureLunaCheckpoint?: boolean;
+    linkifyRoot?: string;
     externalProgress?: boolean;
   };
 }
@@ -216,6 +217,7 @@ async function run(message: RunMessage): Promise<void> {
     ...(message.turn.conversationKey ? { conversationKey: message.turn.conversationKey } : {}),
     abortSignal: abortController.signal,
     ...(message.turn.compaction ? { compaction: true } : {}),
+    ...(message.turn.linkifyRoot ? { linkifyRoot: message.turn.linkifyRoot } : {}),
     ...(progress ? {
       externalProgress: progress,
       completionFence: {
