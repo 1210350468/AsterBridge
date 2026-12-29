@@ -1138,6 +1138,10 @@ export interface ChatGptModelPickerState {
   ariaLabel: string | null;
   text: string;
   dataState: string | null;
+  navigationTarget: string | null;
+  inModelPicker: boolean;
+  ariaHaspopup: string | null;
+  rect: { x: number; y: number; width: number; height: number } | null;
 }
 
 export async function readModelPickerState(
@@ -1163,6 +1167,13 @@ export async function readModelPickerState(
         ariaLabel: el.getAttribute("aria-label"),
         text: (el.textContent ?? "").replace(/\s+/g, " ").trim(),
         dataState: el.getAttribute("data-state"),
+        navigationTarget: el.getAttribute("data-composer-navigation-target"),
+        inModelPicker: Boolean(el.closest("[data-composer-model-picker]")),
+        ariaHaspopup: el.getAttribute("aria-haspopup"),
+        rect: (() => {
+          const r = el.getBoundingClientRect();
+          return { x: r.x, y: r.y, width: r.width, height: r.height };
+        })(),
       };
     }).catch(() => undefined);
     if (result && typeof result === "object") evaluated = result;
@@ -1178,6 +1189,12 @@ export async function readModelPickerState(
     text: evaluated?.text ?? await locatorText(trigger).catch(() => ""),
     dataState: evaluated?.dataState
       ?? await trigger.getAttribute?.("data-state")?.catch(() => null) ?? null,
+    navigationTarget: evaluated?.navigationTarget
+      ?? await trigger.getAttribute?.("data-composer-navigation-target")?.catch(() => null) ?? null,
+    inModelPicker: evaluated?.inModelPicker ?? false,
+    ariaHaspopup: evaluated?.ariaHaspopup
+      ?? await trigger.getAttribute?.("aria-haspopup")?.catch(() => null) ?? null,
+    rect: evaluated?.rect ?? null,
   };
 }
 
@@ -1219,16 +1236,21 @@ export async function waitForModelPickerReady(
   }
 }
 
-export async function clickPickerTrigger(trigger: Locator): Promise<void> {
-  await waitForModelPickerReady(trigger);
+export async function clickPickerTrigger(
+  trigger: Locator,
+  budgetMs = 20_000,
+): Promise<void> {
+  const deadline = Date.now() + budgetMs;
+  const remaining = () => Math.max(0, deadline - Date.now());
+  await waitForModelPickerReady(trigger, Math.min(15_000, remaining()));
   try {
-    await trigger.click({ timeout: 5_000 });
+    await trigger.click({ timeout: Math.max(500, Math.min(5_000, remaining())) });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    if (!/detached|not attached|Timeout/i.test(message)) throw error;
-    await sleepMs(750);
-    await waitForModelPickerReady(trigger);
-    await trigger.click({ timeout: 5_000 });
+    if (!/detached|not attached|Timeout/i.test(message) || remaining() <= 0) throw error;
+    await sleepMs(Math.min(750, remaining()));
+    await waitForModelPickerReady(trigger, Math.min(15_000, remaining()));
+    await trigger.click({ timeout: Math.max(500, Math.min(5_000, remaining())) });
   }
 }
 
@@ -1237,34 +1259,45 @@ export async function setChatGptThinkModeViaMenuTrigger(
   enabled: boolean,
   captureDiagnostic?: (checkpoint: string) => Promise<void>,
   knownPage?: Page,
+  timeoutMs = 20_000,
 ): Promise<{ ok: boolean; inventory: ChatGptThinkMenuItemInventory[]; detail: string }> {
   const page = knownPage ?? trigger.page();
+  // Hard bound for the whole menu-open/select/verify sequence: a wrong
+  // or dead trigger must fail with inventory in ~20s, not burn the
+  // 120s effort_selection stage timeout (observed 2026-12-29).
+  const overallDeadline = Date.now() + timeoutMs;
+  const remaining = () => Math.max(0, overallDeadline - Date.now());
   let items: ThinkMenuItem[] = [];
   let index = -1;
   // The picker menu intermittently opens without its entries (or does not
   // open on the first click); one bounded reopen retry before failing.
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    await clickPickerTrigger(trigger);
-    const deadline = Date.now() + 5_000;
+  for (let attempt = 0; attempt < 2 && remaining() > 0; attempt += 1) {
+    await clickPickerTrigger(trigger, remaining());
+    const deadline = Math.min(Date.now() + 5_000, overallDeadline);
     items = [];
     while (Date.now() < deadline) {
       items = await collectThinkMenuItems(page);
       if (items.length > 0) break;
-      await sleepMs(100);
+      await sleepMs(Math.min(100, Math.max(0, deadline - Date.now())));
     }
     index = selectThinkMenuItem(items, enabled);
     if (index >= 0 || attempt === 1) break;
     await closeThinkMenu(page, trigger);
-    await sleepMs(750);
+    await sleepMs(Math.min(750, remaining()));
   }
   const inventory = items.map(({ locator: _locator, ...rest }) => rest);
   if (index < 0) {
     await captureDiagnostic?.("think-menu-failed").catch(() => {});
     await closeThinkMenu(page, trigger);
+    const triggerState = await readModelPickerState(trigger).catch(() => undefined);
     return {
       ok: false,
       inventory,
-      detail: `no ${enabled ? "Think" : "Instant/default"} entry; ${thinkInventorySummary(inventory)}`,
+      detail: `no ${enabled ? "Think" : "Instant/default"} entry within ${timeoutMs}ms; `
+        + (triggerState
+          ? `trigger ${modelPickerCandidateSummary(triggerState, modelPickerCandidateScore(triggerState))}; `
+          : "")
+        + thinkInventorySummary(inventory),
     };
   }
   const item = items[index]!;
@@ -1273,12 +1306,12 @@ export async function setChatGptThinkModeViaMenuTrigger(
   const itemTarget = enabled ? target : "true";
   if (thinkMenuItemState(item) !== itemTarget || !item.text) {
     if (!(thinkMenuItemState(item) === itemTarget)) {
-      await item.locator.click({ timeout: 5_000 });
+      await item.locator.click({ timeout: Math.max(500, Math.min(5_000, remaining())) });
     }
   }
   // Verify: trigger label shows the selected mode, or the entry reports
   // the target state, or the menu closed after selection.
-  const verifyDeadline = Date.now() + 3_000;
+  const verifyDeadline = Math.min(Date.now() + 3_000, overallDeadline);
   let verified = false;
   while (Date.now() < verifyDeadline && !verified) {
     const pickerState = await readModelPickerState(trigger).catch(() => undefined);
@@ -1354,15 +1387,44 @@ export async function findComposerPickerButton(
 }
 
 /**
- * Locate the model-picker trigger by stable attributes. Visible text and
- * accessible name vary with mode/pending state (observed: text "Think",
- * aria-label "Select ChatGPT model",
- * data-selected-reasoning-effort="none",
- * data-composer-navigation-target="reasoning"), and exact-text lookup
- * intermittently misses while pending. No visible filter first: an inert
- * pending button can fail visibility/actionability checks despite a real
- * rect; uniqueness is still enforced.
+ * Strict picker-trigger validation/ranking. Observed 2026-12-29: the
+ * first [data-composer-model-picker] button match was a decoy labelled
+ * "6" (selectedEffort=none) while the real Think button sat visible in
+ * the same picker; clicking the decoy opened no menu and effort
+ * selection burned the full 120s stage timeout. A candidate is only
+ * validated by aria-label "Select ChatGPT model",
+ * data-composer-navigation-target="reasoning", or exact mode text
+ * (Think/Instant/Luna/Default/Fast) inside the picker; in-picker
+ * mode-text outranks attribute-only matches elsewhere. Unvalidated or
+ * tied candidates are never clicked.
  */
+export function modelPickerCandidateScore(
+  state: ChatGptModelPickerState,
+): number {
+  const modeText = /^(think|instant|luna|default|fast)$/i.test(state.text.trim());
+  const selectLabel = /^select chatgpt model$/i.test((state.ariaLabel ?? "").trim());
+  const reasoningTarget = state.navigationTarget === "reasoning";
+  if (state.inModelPicker && modeText) return 100;
+  if (state.inModelPicker && (selectLabel || reasoningTarget)) return 90;
+  if (modeText && (selectLabel || reasoningTarget)) return 80;
+  if (selectLabel || reasoningTarget) return 50;
+  return 0;
+}
+
+function modelPickerCandidateSummary(
+  state: ChatGptModelPickerState, score: number,
+): string {
+  const rect = state.rect
+    ? `${Math.round(state.rect.x)},${Math.round(state.rect.y)} `
+      + `${Math.round(state.rect.width)}x${Math.round(state.rect.height)}`
+    : "no-rect";
+  return `score=${score} text=${JSON.stringify(state.text)} `
+    + `ariaLabel=${JSON.stringify(state.ariaLabel)} `
+    + `navTarget=${state.navigationTarget} inPicker=${state.inModelPicker} `
+    + `selectedEffort=${state.selectedEffort} dataState=${state.dataState} `
+    + `haspopup=${state.ariaHaspopup} rect=${rect}`;
+}
+
 export async function findModelPickerTrigger(
   composerForm: Locator,
 ): Promise<Locator | undefined> {
@@ -1377,17 +1439,40 @@ export async function findModelPickerTrigger(
     : undefined;
   if (page && typeof page.locator === "function") roots.push(page as unknown as Locator);
   if (typeof composerForm.locator === "function") roots.push(composerForm);
+  const candidates: { locator: Locator; state: ChatGptModelPickerState; score: number }[] = [];
+  const seen = new Set<string>();
   for (const root of roots) {
     for (const selector of selectors) {
       const scope = root.locator(selector);
+      if (!scope || typeof scope.count !== "function") continue;
       const count = await scope.count().catch(() => 0);
-      if (count > 1 && selector !== "[data-composer-model-picker] button") {
-        throw new Error(`ChatGPT exposed ${count} model picker triggers (${selector})`);
+      for (let index = 0; index < Math.min(count, 20); index += 1) {
+        const locator = typeof scope.nth === "function" ? scope.nth(index) : scope.first();
+        const state = await readModelPickerState(locator).catch(() => undefined);
+        if (!state) continue;
+        const key = [state.text, state.ariaLabel, state.navigationTarget,
+          state.inModelPicker, state.rect
+            ? `${Math.round(state.rect.x)},${Math.round(state.rect.y)},`
+              + `${Math.round(state.rect.width)}x${Math.round(state.rect.height)}`
+            : ""].join("|");
+        if (seen.has(key)) continue;
+        seen.add(key);
+        candidates.push({ locator, state, score: modelPickerCandidateScore(state) });
       }
-      if (count === 1) return scope.first();
     }
   }
-  return undefined;
+  const valid = candidates.filter(c => c.score > 0)
+    .sort((a, b) => b.score - a.score);
+  if (candidates.length > 1 || (candidates.length === 1 && valid.length === 0)) {
+    console.info("[chatgpt-web] model picker candidates: "
+      + candidates.map(c => modelPickerCandidateSummary(c.state, c.score)).join("; "));
+  }
+  if (valid.length === 0) return undefined;
+  if (valid.length > 1 && valid[0]!.score === valid[1]!.score) {
+    throw new Error("ChatGPT exposed ambiguous model picker triggers: "
+      + valid.map(c => modelPickerCandidateSummary(c.state, c.score)).join("; "));
+  }
+  return valid[0]!.locator;
 }
 
 /** data-selected-reasoning-effort values meaning Think is on/off. */
@@ -1448,7 +1533,7 @@ export async function setChatGptThinkMode(
   // misses while the picker is pending/inert, and the trigger label is
   // not proof of state (label "Think" with
   // data-selected-reasoning-effort="none" means Think is off).
-  const picker = await findModelPickerTrigger(composerForm).catch(() => undefined);
+  const picker = await findModelPickerTrigger(composerForm);
   if (picker) {
     const state = await waitForModelPickerReady(picker);
     if (pickerEffortMatches(state.selectedEffort, enabled) === true) {

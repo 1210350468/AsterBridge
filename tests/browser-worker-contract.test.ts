@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Page } from "playwright-core";
-import { CHATGPT_BROWSER_OBSERVATION_PROBE_TIMEOUT_MS, CHATGPT_COMPOSER_DOCUMENT_END_KEY, CHATGPT_MULTIPART_RESPONSE_DOM_GRACE_MS, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserObservationTimeoutError, ChatGptBrowserWorker, ChatGptPromptAttachmentIntegrityError, ChatGptSuspensionClock, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_PAGE_REBINDS, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinLimits, browserDiagnosticCheckpoint, browserDiagnosticIncludesScreenshot, browserStageTimeouts, chatGptFileAttachmentTimeoutMs, clickPickerTrigger, chatGptPhysicalTaskSurfacePlan, chatGptRetainedPageIsObservable, chatGptRetainedSurfaceEvictionCandidate, chatGptSendStageTimeoutMs, chatGptSubmissionEvidence, connectAfterClosingBrowserConnection, isChatGptTraceControl, redactChatGptUiDiagnostic, remainingStageBudgetMs, resolveBrowserConfig, resolveChatGptToolConfirmation, setChatGptThinkMode, stripChatGptTraceControlSuffix, throwIfChatGptLoggedOutSurface, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert, withChatGptBrowserObservationTimeout } from "../src/adapters/chatgpt-web/browser-worker";
+import { CHATGPT_BROWSER_OBSERVATION_PROBE_TIMEOUT_MS, CHATGPT_COMPOSER_DOCUMENT_END_KEY, CHATGPT_MULTIPART_RESPONSE_DOM_GRACE_MS, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserObservationTimeoutError, ChatGptBrowserWorker, ChatGptPromptAttachmentIntegrityError, ChatGptSuspensionClock, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_PAGE_REBINDS, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinLimits, browserDiagnosticCheckpoint, browserDiagnosticIncludesScreenshot, browserStageTimeouts, chatGptFileAttachmentTimeoutMs, clickPickerTrigger, chatGptPhysicalTaskSurfacePlan, chatGptRetainedPageIsObservable, chatGptRetainedSurfaceEvictionCandidate, chatGptSendStageTimeoutMs, chatGptSubmissionEvidence, connectAfterClosingBrowserConnection, isChatGptTraceControl, redactChatGptUiDiagnostic, remainingStageBudgetMs, resolveBrowserConfig, resolveChatGptToolConfirmation, setChatGptThinkMode, setChatGptThinkModeViaMenuTrigger, stripChatGptTraceControlSuffix, throwIfChatGptLoggedOutSurface, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert, withChatGptBrowserObservationTimeout } from "../src/adapters/chatgpt-web/browser-worker";
 import { ChatGptWebAdapterError, chatGptStoppedThinkingError } from "../src/adapters/chatgpt-web/adapter-error";
 import { CHATGPT_STOPPED_THINKING_LABELS, isChatGptStoppedThinkingLabel } from "../src/adapters/chatgpt-web/ui-labels";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
@@ -3075,4 +3075,88 @@ test("picker trigger click retries once after a DOM detach", async () => {
   };
   await clickPickerTrigger(trigger as never);
   expect(clicks).toBe(2);
+});
+
+test("Think picker ignores decoy button labelled 6 before real picker", async () => {
+  // Observed 2026-12-29 trace e8663f056fe5: first picker-button match was
+  // labelled "6" (selectedEffort=none); real Think button visible in the
+  // same picker. Decoy must never be clicked.
+  const state = { open: false, effort: "none", decoyClicks: 0, realClicks: 0,
+    checked: { Instant: true, Think: false } };
+  const items = ["Instant", "Think"].map(label => ({
+    innerText: async () => label,
+    getAttribute: async (name: string) =>
+      name === "aria-checked" ? String(state.checked[label as "Instant" | "Think"]) : null,
+    click: async () => {
+      state.checked = { Instant: label === "Instant", Think: label === "Think" };
+      state.effort = label === "Think" ? "medium" : "none";
+      state.open = false;
+    },
+  }));
+  const mk = (text: string, x: number, onClick: () => void) => ({
+    innerText: async () => text,
+    getAttribute: async (name: string) => name === "data-state"
+      ? (state.open ? "open" : "closed")
+      : name === "data-selected-reasoning-effort" ? state.effort
+      : name === "aria-label" ? "Select ChatGPT model" : null,
+    evaluate: async () => ({
+      pending: false, inert: false, disabled: false,
+      selectedEffort: state.effort, ariaLabel: "Select ChatGPT model",
+      text, dataState: state.open ? "open" : "closed",
+      navigationTarget: "reasoning", inModelPicker: true,
+      ariaHaspopup: "menu", rect: { x, y: 493, width: 90, height: 36 },
+    }),
+    click: async () => { onClick(); },
+    page: () => page,
+  });
+  const decoy = mk("6", 1000, () => { state.decoyClicks += 1; });
+  const real = mk("Think", 1107, () => { state.realClicks += 1; state.open = true; });
+  const both = [decoy, real];
+  const page = {
+    locator: () => ({
+      count: async () => both.length,
+      nth: (i: number) => both[i],
+      first: () => both[0],
+    }),
+    getByRole: (role: string) => ({
+      filter: () => role === "menuitemradio" && state.open
+        ? { count: async () => items.length, nth: (i: number) => items[i], first: () => items[0] }
+        : { count: async () => 0, nth: () => items[0], first: () => items[0] },
+    }),
+    keyboard: { press: async () => { state.open = false; } },
+  };
+  const container = {
+    page: () => page,
+    getByRole: () => ({ filter: () => ({ count: async () => 0, first: () => real }) }),
+  };
+  await setChatGptThinkMode(container as never, true);
+  expect(state.decoyClicks).toBe(0);
+  expect(state.realClicks).toBe(1);
+  expect(state.checked.Think).toBe(true);
+});
+
+test("Think menu-open failure is bounded with inventory, not stage timeout", async () => {
+  const trigger = {
+    innerText: async () => "Think",
+    getAttribute: async () => null,
+    evaluate: async () => ({
+      pending: false, inert: false, disabled: false, selectedEffort: "none",
+      ariaLabel: "Select ChatGPT model", text: "Think", dataState: "closed",
+      navigationTarget: "reasoning", inModelPicker: true,
+      ariaHaspopup: "menu", rect: { x: 1107, y: 493, width: 90, height: 36 },
+    }),
+    click: async () => {},
+    page: () => page,
+  };
+  const page = {
+    getByRole: () => ({ filter: () => ({ count: async () => 0, nth: () => trigger, first: () => trigger }) }),
+    keyboard: { press: async () => {} },
+  };
+  const started = Date.now();
+  const result = await setChatGptThinkModeViaMenuTrigger(
+    trigger as never, true, undefined, page as never, 1_500);
+  expect(result.ok).toBe(false);
+  expect(result.detail).toContain("within 1500ms");
+  expect(result.detail).toContain("menu inventory: []");
+  expect(Date.now() - started).toBeLessThan(5_000);
 });
