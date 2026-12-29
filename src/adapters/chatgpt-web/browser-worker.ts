@@ -1019,6 +1019,34 @@ interface ThinkMenuItem extends ChatGptThinkMenuItemInventory {
 const sleepMs = (ms: number): Promise<void> =>
   new Promise(resolveSleep => setTimeout(resolveSleep, ms));
 
+/**
+ * Race a Playwright call against a hard bound. Several locator calls
+ * (innerText/getAttribute/evaluate/count) auto-wait with the default
+ * timeout when their element detaches/re-renders; stacked sequentially
+ * they burned the whole 120s effort_selection stage in silence after
+ * the candidates log (traces abc584af11fc/36c651bea155, 2026-12-29),
+ * defeating the 20s menu bound. Every step in the Think path is now
+ * individually bounded and the sequence checks an overall deadline.
+ */
+export async function boundedThinkCall<T>(
+  call: () => Promise<T>, timeoutMs: number, fallback: T,
+): Promise<T> {
+  if (timeoutMs <= 0) return fallback;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(call),
+      new Promise<T>(resolveRace => {
+        timer = setTimeout(() => resolveRace(fallback), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return fallback;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function locatorText(locator: Locator): Promise<string> {
   const candidate = locator as Locator & {
     innerText?: () => Promise<string>;
@@ -1026,13 +1054,16 @@ async function locatorText(locator: Locator): Promise<string> {
   };
   try {
     const text = candidate.innerText
-      ? await candidate.innerText()
+      ? await boundedThinkCall(
+        () => candidate.innerText!({ timeout: 1_000 } as never), 1_500, "")
       : candidate.textContent
-        ? await candidate.textContent()
+        ? await boundedThinkCall(
+          () => candidate.textContent!({ timeout: 1_000 } as never), 1_500, null)
         : null;
     if (text?.trim()) return text.replace(/\s+/g, " ").trim();
   } catch { /* fall through to aria-label */ }
-  return (await locator.getAttribute?.("aria-label")?.catch(() => null))?.trim() ?? "";
+  return (await boundedThinkCall(
+    () => locator.getAttribute("aria-label", { timeout: 1_000 }), 1_500, null))?.trim() ?? "";
 }
 
 function thinkMenuItemState(item: ChatGptThinkMenuItemInventory): string | null {
@@ -1041,7 +1072,9 @@ function thinkMenuItemState(item: ChatGptThinkMenuItemInventory): string | null 
       : item.dataState === "unchecked" || item.dataState === "off" ? "false" : null);
 }
 
-async function collectThinkMenuItems(page: Page): Promise<ThinkMenuItem[]> {
+async function collectThinkMenuItems(
+  page: Page, deadlineMs = Date.now() + 10_000,
+): Promise<ThinkMenuItem[]> {
   const items: ThinkMenuItem[] = [];
   const seen = new Set<string>();
   for (const role of ["menuitemcheckbox", "menuitemradio", "menuitem", "option", "button"] as const) {
@@ -1049,7 +1082,9 @@ async function collectThinkMenuItems(page: Page): Promise<ThinkMenuItem[]> {
     try {
       locator = page.getByRole(role).filter({ visible: true });
     } catch { continue; }
-    const count = await locator.count().catch(() => 0);
+    if (Date.now() >= deadlineMs) break;
+    const count = await boundedThinkCall(
+      () => locator.count(), Math.min(1_500, deadlineMs - Date.now()), 0);
     for (let index = 0; index < Math.min(count, 40); index += 1) {
       const itemLocator = typeof locator.nth === "function" ? locator.nth(index) : locator.first();
       const text = (await locatorText(itemLocator)).slice(0, 120);
@@ -1063,10 +1098,14 @@ async function collectThinkMenuItems(page: Page): Promise<ThinkMenuItem[]> {
         locator: itemLocator,
         role,
         text,
-        ariaPressed: await itemLocator.getAttribute?.("aria-pressed")?.catch(() => null) ?? null,
-        ariaChecked: await itemLocator.getAttribute?.("aria-checked")?.catch(() => null) ?? null,
-        ariaSelected: await itemLocator.getAttribute?.("aria-selected")?.catch(() => null) ?? null,
-        dataState: await itemLocator.getAttribute?.("data-state")?.catch(() => null) ?? null,
+        ariaPressed: await boundedThinkCall(
+          () => itemLocator.getAttribute("aria-pressed", { timeout: 500 }), 800, null),
+        ariaChecked: await boundedThinkCall(
+          () => itemLocator.getAttribute("aria-checked", { timeout: 500 }), 800, null),
+        ariaSelected: await boundedThinkCall(
+          () => itemLocator.getAttribute("aria-selected", { timeout: 500 }), 800, null),
+        dataState: await boundedThinkCall(
+          () => itemLocator.getAttribute("data-state", { timeout: 500 }), 800, null),
       });
     }
   }
@@ -1110,13 +1149,15 @@ function thinkInventorySummary(items: readonly ChatGptThinkMenuItemInventory[]):
 
 async function closeThinkMenu(page: Page, trigger?: Locator): Promise<void> {
   const state = trigger
-    ? await trigger.getAttribute?.("data-state")?.catch(() => null) ?? null
+    ? await boundedThinkCall(
+      () => trigger.getAttribute("data-state", { timeout: 500 }), 800, null)
     : null;
   const expanded = trigger
-    ? await trigger.getAttribute?.("aria-expanded")?.catch(() => null) ?? null
+    ? await boundedThinkCall(
+      () => trigger.getAttribute("aria-expanded", { timeout: 500 }), 800, null)
     : null;
   if (state === "closed" || expanded === "false") return;
-  await page.keyboard.press("Escape").catch(() => {});
+  await boundedThinkCall(() => page.keyboard.press("Escape"), 1_500, undefined);
 }
 
 /**
@@ -1149,7 +1190,7 @@ export async function readModelPickerState(
 ): Promise<ChatGptModelPickerState> {
   let evaluated: Partial<ChatGptModelPickerState> | undefined;
   if (typeof trigger.evaluate === "function") {
-    const result = await trigger.evaluate((element: Element) => {
+    const result = await boundedThinkCall(() => trigger.evaluate((element: Element) => {
       const el = element as HTMLElement & { inert?: boolean };
       const pendingRoot = el.closest('[data-model-picker-pending="true"]');
       let interactivity: string | undefined;
@@ -1175,7 +1216,7 @@ export async function readModelPickerState(
           return { x: r.x, y: r.y, width: r.width, height: r.height };
         })(),
       };
-    }).catch(() => undefined);
+    }), 2_000, undefined);
     if (result && typeof result === "object") evaluated = result;
   }
   return {
@@ -1183,17 +1224,22 @@ export async function readModelPickerState(
     inert: evaluated?.inert ?? false,
     disabled: evaluated?.disabled ?? false,
     selectedEffort: evaluated?.selectedEffort
-      ?? await trigger.getAttribute?.("data-selected-reasoning-effort")?.catch(() => null) ?? null,
+      ?? await boundedThinkCall(
+        () => trigger.getAttribute("data-selected-reasoning-effort", { timeout: 500 }), 800, null),
     ariaLabel: evaluated?.ariaLabel
-      ?? await trigger.getAttribute?.("aria-label")?.catch(() => null) ?? null,
+      ?? await boundedThinkCall(
+        () => trigger.getAttribute("aria-label", { timeout: 500 }), 800, null),
     text: evaluated?.text ?? await locatorText(trigger).catch(() => ""),
     dataState: evaluated?.dataState
-      ?? await trigger.getAttribute?.("data-state")?.catch(() => null) ?? null,
+      ?? await boundedThinkCall(
+        () => trigger.getAttribute("data-state", { timeout: 500 }), 800, null),
     navigationTarget: evaluated?.navigationTarget
-      ?? await trigger.getAttribute?.("data-composer-navigation-target")?.catch(() => null) ?? null,
+      ?? await boundedThinkCall(
+        () => trigger.getAttribute("data-composer-navigation-target", { timeout: 500 }), 800, null),
     inModelPicker: evaluated?.inModelPicker ?? false,
     ariaHaspopup: evaluated?.ariaHaspopup
-      ?? await trigger.getAttribute?.("aria-haspopup")?.catch(() => null) ?? null,
+      ?? await boundedThinkCall(
+        () => trigger.getAttribute("aria-haspopup", { timeout: 500 }), 800, null),
     rect: evaluated?.rect ?? null,
   };
 }
@@ -1208,9 +1254,9 @@ export async function readModelPickerState(
  */
 export async function waitForModelPickerReady(
   trigger: Locator,
-  timeoutMs = 15_000,
+  timeoutMs = 8_000,
 ): Promise<ChatGptModelPickerState> {
-  const deadline = Date.now() + timeoutMs;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
   let state = await readModelPickerState(trigger);
   let lastKey = "";
   for (;;) {
@@ -1236,22 +1282,118 @@ export async function waitForModelPickerReady(
   }
 }
 
+async function pickerMenuIsOpen(trigger: Locator): Promise<boolean> {
+  const state = await readModelPickerState(trigger).catch(() => undefined);
+  if (state?.dataState === "open") return true;
+  const expanded = await boundedThinkCall(
+    () => trigger.getAttribute("aria-expanded", { timeout: 500 }), 800, null);
+  return expanded === "true";
+}
+
+/**
+ * Robust bounded activation: plain click, then focus+Enter, focus+Space,
+ * then a DOM click dispatch, verifying data-state=open /
+ * aria-expanded=true after each attempt and logging attempt + result.
+ * Each attempt is individually bounded (click <=5s, others <=2s) and
+ * the whole sequence respects budgetMs; a hanging actionability wait
+ * can no longer silence the turn for 120s. Returns whether the menu
+ * reports open; callers still poll inventory briefly either way, since
+ * some shells open the menu without flipping trigger attributes.
+ */
 export async function clickPickerTrigger(
   trigger: Locator,
   budgetMs = 20_000,
-): Promise<void> {
-  const deadline = Date.now() + budgetMs;
+): Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, budgetMs);
   const remaining = () => Math.max(0, deadline - Date.now());
-  await waitForModelPickerReady(trigger, Math.min(15_000, remaining()));
-  try {
-    await trigger.click({ timeout: Math.max(500, Math.min(5_000, remaining())) });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (!/detached|not attached|Timeout/i.test(message) || remaining() <= 0) throw error;
-    await sleepMs(Math.min(750, remaining()));
-    await waitForModelPickerReady(trigger, Math.min(15_000, remaining()));
-    await trigger.click({ timeout: Math.max(500, Math.min(5_000, remaining())) });
+  await waitForModelPickerReady(trigger, Math.min(8_000, remaining()));
+  let clickErrored = false;
+  const attempts: { name: string; when?: () => boolean;
+    run: () => Promise<unknown> }[] = [
+    { name: "click", run: () => trigger.click(
+      { timeout: Math.max(250, Math.min(5_000, remaining())) }) },
+    // Detach/timeout on first click: locator re-resolves, retry once.
+    // Only when the click actually errored — a successful click that
+    // opened the menu must not be repeated (it would toggle closed).
+    { name: "click-retry", when: () => clickErrored,
+      run: () => trigger.click(
+        { timeout: Math.max(250, Math.min(5_000, remaining())) }) },
+    { name: "focus+Enter", run: async () => {
+        await boundedThinkCall(
+          () => trigger.focus({ timeout: 1_000 }), 1_500, undefined);
+        const page = typeof trigger.page === "function" ? trigger.page() : undefined;
+        if (page) {
+          await boundedThinkCall(
+            () => page.keyboard.press("Enter"), 1_500, undefined);
+        } else {
+          await boundedThinkCall(
+            () => trigger.press("Enter", { timeout: 1_000 }), 1_500, undefined);
+        }
+      } },
+    { name: "focus+Space", run: async () => {
+        await boundedThinkCall(
+          () => trigger.focus({ timeout: 1_000 }), 1_500, undefined);
+        const page = typeof trigger.page === "function" ? trigger.page() : undefined;
+        if (page) {
+          await boundedThinkCall(
+            () => page.keyboard.press("Space"), 1_500, undefined);
+        } else {
+          await boundedThinkCall(
+            () => trigger.press("Space", { timeout: 1_000 }), 1_500, undefined);
+        }
+      } },
+    { name: "evaluate-click", run: () => boundedThinkCall(
+      () => trigger.evaluate((element: Element) => {
+        (element as HTMLElement).click();
+      }), 2_000, undefined) },
+  ];
+  for (const attempt of attempts) {
+    if (remaining() <= 0) break;
+    if (attempt.when && !attempt.when()) continue;
+    let error = "";
+    await boundedThinkCall(async () => {
+      try {
+        await attempt.run();
+      } catch (caught) {
+        error = caught instanceof Error ? caught.message : String(caught);
+        if (attempt.name.startsWith("click")) clickErrored = true;
+      }
+    }, Math.min(attempt.name.startsWith("click")
+        ? Math.max(1_000, Math.min(6_000, remaining() * 0.4)) : 3_500,
+        remaining()),
+    undefined);
+    if (!error && attempt.name.startsWith("click") && remaining() <= 0) {
+      clickErrored = true;
+      error = "click exceeded activation budget";
+    }
+    // Give the shell a brief settle to flip state / render entries.
+    const settleDeadline = Math.min(Date.now() + 700, deadline);
+    let open = await pickerMenuIsOpen(trigger);
+    while (!open && Date.now() < settleDeadline) {
+      // Some shells render entries without flipping trigger attributes;
+      // visible entries mean the menu is open — further activation
+      // attempts would toggle it closed.
+      const page = typeof trigger.page === "function" ? trigger.page() : undefined;
+      if (page && typeof page.getByRole === "function") {
+        const items = await collectThinkMenuItems(page, settleDeadline)
+          .catch(() => []);
+        if (items.length > 0) { open = true; break; }
+      }
+      await sleepMs(Math.min(150, settleDeadline - Date.now()));
+      open = await pickerMenuIsOpen(trigger);
+    }
+    const state = await readModelPickerState(trigger).catch(() => undefined);
+    console.info(
+      `[chatgpt-web] model picker activation attempt=${attempt.name} `
+      + `open=${open} dataState=${state?.dataState ?? null} `
+      + `selectedEffort=${state?.selectedEffort ?? null}`
+      + (error ? ` error=${JSON.stringify(error.slice(0, 200))}` : ""));
+    if (open) return true;
+    if (attempt.name === "click" && remaining() > 0) {
+      await waitForModelPickerReady(trigger, Math.min(3_000, remaining()));
+    }
   }
+  return pickerMenuIsOpen(trigger);
 }
 
 export async function setChatGptThinkModeViaMenuTrigger(
@@ -1259,7 +1401,7 @@ export async function setChatGptThinkModeViaMenuTrigger(
   enabled: boolean,
   captureDiagnostic?: (checkpoint: string) => Promise<void>,
   knownPage?: Page,
-  timeoutMs = 20_000,
+  timeoutMs = 25_000,
 ): Promise<{ ok: boolean; inventory: ChatGptThinkMenuItemInventory[]; detail: string }> {
   const page = knownPage ?? trigger.page();
   // Hard bound for the whole menu-open/select/verify sequence: a wrong
@@ -1272,11 +1414,11 @@ export async function setChatGptThinkModeViaMenuTrigger(
   // The picker menu intermittently opens without its entries (or does not
   // open on the first click); one bounded reopen retry before failing.
   for (let attempt = 0; attempt < 2 && remaining() > 0; attempt += 1) {
-    await clickPickerTrigger(trigger, remaining());
-    const deadline = Math.min(Date.now() + 5_000, overallDeadline);
+    await clickPickerTrigger(trigger, Math.min(12_000, remaining()));
+    const deadline = Math.min(Date.now() + 10_000, overallDeadline);
     items = [];
     while (Date.now() < deadline) {
-      items = await collectThinkMenuItems(page);
+      items = await collectThinkMenuItems(page, deadline);
       if (items.length > 0) break;
       await sleepMs(Math.min(100, Math.max(0, deadline - Date.now())));
     }
@@ -1287,7 +1429,9 @@ export async function setChatGptThinkModeViaMenuTrigger(
   }
   const inventory = items.map(({ locator: _locator, ...rest }) => rest);
   if (index < 0) {
-    await captureDiagnostic?.("think-menu-failed").catch(() => {});
+    await boundedThinkCall(
+      () => captureDiagnostic?.("think-menu-failed") ?? Promise.resolve(),
+      3_000, undefined);
     await closeThinkMenu(page, trigger);
     const triggerState = await readModelPickerState(trigger).catch(() => undefined);
     return {
@@ -1306,7 +1450,9 @@ export async function setChatGptThinkModeViaMenuTrigger(
   const itemTarget = enabled ? target : "true";
   if (thinkMenuItemState(item) !== itemTarget || !item.text) {
     if (!(thinkMenuItemState(item) === itemTarget)) {
-      await item.locator.click({ timeout: Math.max(500, Math.min(5_000, remaining())) });
+      await boundedThinkCall(() => item.locator.click(
+        { timeout: Math.max(250, Math.min(5_000, remaining())) }),
+        Math.min(6_000, remaining()), undefined);
     }
   }
   // Verify: trigger label shows the selected mode, or the entry reports
@@ -1324,7 +1470,8 @@ export async function setChatGptThinkModeViaMenuTrigger(
     else if (!enabled && triggerText && !/^think$/i.test(triggerText)
       && /\b(instant|luna|default|fast)\b/i.test(triggerText)) verified = true;
     else {
-      const refreshed = await collectThinkMenuItems(page).catch(() => []);
+      const refreshed = await collectThinkMenuItems(page, verifyDeadline)
+        .catch(() => []);
       const refreshedIndex = selectThinkMenuItem(refreshed, enabled);
       const refreshedItem = refreshedIndex >= 0 ? refreshed[refreshedIndex] : undefined;
       if (refreshedItem && thinkMenuItemState(refreshedItem) === itemTarget) verified = true;
@@ -1339,12 +1486,14 @@ export async function setChatGptThinkModeViaMenuTrigger(
     if (!verified) await sleepMs(100);
   }
   if (!verified) {
-    await captureDiagnostic?.("think-menu-failed").catch(() => {});
+    await boundedThinkCall(
+      () => captureDiagnostic?.("think-menu-failed") ?? Promise.resolve(),
+      3_000, undefined);
     await closeThinkMenu(page, trigger);
     return {
       ok: false,
       inventory,
-      detail: `selection not verified; trigger=${JSON.stringify(await locatorText(trigger).catch(() => ""))}; `
+      detail: `selection not verified within ${timeoutMs}ms; trigger=${JSON.stringify(await locatorText(trigger).catch(() => ""))}; `
         + thinkInventorySummary(inventory),
     };
   }
@@ -1454,7 +1603,7 @@ export async function findModelPickerTrigger(
     for (const selector of selectors) {
       const scope = root.locator(selector);
       if (!scope || typeof scope.count !== "function") continue;
-      const count = await scope.count().catch(() => 0);
+      const count = await boundedThinkCall(() => scope.count(), 1_500, 0);
       for (let index = 0; index < Math.min(count, 20); index += 1) {
         const locator = typeof scope.nth === "function" ? scope.nth(index) : scope.first();
         const state = await readModelPickerState(locator).catch(() => undefined);
@@ -1609,7 +1758,7 @@ export async function setChatGptThinkMode(
   // data-selected-reasoning-effort="none" means Think is off).
   const picker = await findModelPickerTrigger(composerForm);
   if (picker) {
-    const state = await waitForModelPickerReady(picker);
+    const state = await waitForModelPickerReady(picker, 8_000);
     if (pickerEffortMatches(state.selectedEffort, enabled) === true) {
       await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
       await refocusChatGptComposer(composerForm);

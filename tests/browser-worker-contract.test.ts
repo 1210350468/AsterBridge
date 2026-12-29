@@ -3190,3 +3190,87 @@ test("Think menu-open failure is bounded with inventory, not stage timeout", asy
   expect(result.detail).toContain("menu inventory: []");
   expect(Date.now() - started).toBeLessThan(5_000);
 });
+
+test("Think activation bounds a hanging click and fails with inventory", async () => {
+  // Traces abc584af11fc/36c651bea155: silence after candidates log,
+  // 120s stage timeout. A click whose actionability wait never
+  // resolves must be cut by the activation budget, then the menu
+  // path fails with inventory well inside 25s.
+  const state = { open: false };
+  const trigger = {
+    innerText: async () => "6",
+    getAttribute: async (name: string) => name === "data-state"
+      ? (state.open ? "open" : "closed")
+      : name === "aria-expanded" ? String(state.open) : null,
+    evaluate: async () => ({
+      pending: false, inert: false, disabled: false, selectedEffort: "none",
+      ariaLabel: "Select ChatGPT model", text: "6", dataState: "closed",
+      navigationTarget: "reasoning", inModelPicker: true,
+      ariaHaspopup: "menu", rect: { x: 1027, y: 454, width: 37, height: 36 },
+    }),
+    click: () => new Promise(() => {}), // hangs forever
+    focus: async () => {},
+    press: async () => {},
+    page: () => page,
+  };
+  const page = {
+    getByRole: () => ({ filter: () => ({ count: async () => 0, nth: () => trigger, first: () => trigger }) }),
+    keyboard: { press: async () => {} },
+  };
+  const started = Date.now();
+  const result = await setChatGptThinkModeViaMenuTrigger(
+    trigger as never, true, undefined, page as never, 8_000);
+  expect(result.ok).toBe(false);
+  expect(result.detail).toContain("menu inventory: []");
+  expect(Date.now() - started).toBeLessThan(12_000);
+}, 15_000);
+
+test("Think activation falls back to keyboard Enter when click does not open", async () => {
+  const state = { open: false, effort: "none", keys: [] as string[],
+    checked: { Instant: true, Think: false } };
+  const items = ["Instant", "Think"].map(label => ({
+    innerText: async () => label,
+    getAttribute: async (name: string) =>
+      name === "aria-checked" ? String(state.checked[label as "Instant" | "Think"]) : null,
+    click: async () => {
+      state.checked = { Instant: label === "Instant", Think: label === "Think" };
+      state.effort = label === "Think" ? "medium" : "none";
+      state.open = false;
+    },
+  }));
+  const trigger = {
+    innerText: async () => "6",
+    getAttribute: async (name: string) => name === "data-state"
+      ? (state.open ? "open" : "closed")
+      : name === "aria-expanded" ? String(state.open)
+      : name === "data-selected-reasoning-effort" ? state.effort : null,
+    evaluate: async () => ({
+      pending: false, inert: false, disabled: false,
+      selectedEffort: state.effort, ariaLabel: "Select ChatGPT model",
+      text: "6", dataState: state.open ? "open" : "closed",
+      navigationTarget: "reasoning", inModelPicker: true,
+      ariaHaspopup: "menu", rect: { x: 1027, y: 454, width: 37, height: 36 },
+    }),
+    click: async () => {}, // lands but menu does not open
+    focus: async () => {},
+    page: () => page,
+  };
+  const page = {
+    getByRole: (role: string) => ({
+      filter: () => role === "menuitemradio" && state.open
+        ? { count: async () => items.length, nth: (i: number) => items[i], first: () => items[0] }
+        : { count: async () => 0, nth: () => items[0], first: () => items[0] },
+    }),
+    keyboard: { press: async (key: string) => {
+      state.keys.push(key);
+      if (key === "Enter") state.open = true;
+      if (key === "Escape") state.open = false;
+    } },
+  };
+  const result = await setChatGptThinkModeViaMenuTrigger(
+    trigger as never, true, undefined, page as never, 10_000);
+  expect(result.ok).toBe(true);
+  expect(state.keys).toContain("Enter");
+  expect(state.checked.Think).toBe(true);
+  expect(state.effort).toBe("medium");
+});
