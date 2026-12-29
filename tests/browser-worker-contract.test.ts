@@ -3077,11 +3077,15 @@ test("picker trigger click retries once after a DOM detach", async () => {
   expect(clicks).toBe(2);
 });
 
-test("Think picker ignores decoy button labelled 6 before real picker", async () => {
-  // Observed 2026-12-29 trace e8663f056fe5: first picker-button match was
-  // labelled "6" (selectedEffort=none); real Think button visible in the
-  // same picker. Decoy must never be clicked.
-  const state = { open: false, effort: "none", decoyClicks: 0, realClicks: 0,
+test("Think picker clicks real 6 trigger over Think label chip and refocuses composer", async () => {
+  // Observed 2026-12-29 trace aa5820f7da8d: the "6" button IS the real
+  // picker trigger (aria-label "Select ChatGPT model", navTarget
+  // reasoning, selectedEffort=none, haspopup=menu, in picker); the
+  // exact-text "Think" button is a mode chip with none of those attrs
+  // and clicking it opens no menu. After selection the composer textbox
+  // must be re-clicked/focused or prompt input stays deactivated.
+  const state = { open: false, effort: "none", chipClicks: 0, triggerClicks: 0,
+    composerClicks: 0, composerFocused: false,
     checked: { Instant: true, Think: false } };
   const items = ["Instant", "Think"].map(label => ({
     innerText: async () => label,
@@ -3093,25 +3097,44 @@ test("Think picker ignores decoy button labelled 6 before real picker", async ()
       state.open = false;
     },
   }));
-  const mk = (text: string, x: number, onClick: () => void) => ({
-    innerText: async () => text,
+  const trigger = {
+    innerText: async () => "6",
     getAttribute: async (name: string) => name === "data-state"
       ? (state.open ? "open" : "closed")
       : name === "data-selected-reasoning-effort" ? state.effort
-      : name === "aria-label" ? "Select ChatGPT model" : null,
+      : name === "aria-label" ? "Select ChatGPT model"
+      : name === "data-composer-navigation-target" ? "reasoning"
+      : name === "aria-haspopup" ? "menu" : null,
     evaluate: async () => ({
       pending: false, inert: false, disabled: false,
       selectedEffort: state.effort, ariaLabel: "Select ChatGPT model",
-      text, dataState: state.open ? "open" : "closed",
+      text: "6", dataState: state.open ? "open" : "closed",
       navigationTarget: "reasoning", inModelPicker: true,
-      ariaHaspopup: "menu", rect: { x, y: 493, width: 90, height: 36 },
+      ariaHaspopup: "menu", rect: { x: 1027, y: 454, width: 37, height: 36 },
     }),
-    click: async () => { onClick(); },
+    click: async () => { state.triggerClicks += 1; state.open = true; },
     page: () => page,
-  });
-  const decoy = mk("6", 1000, () => { state.decoyClicks += 1; });
-  const real = mk("Think", 1107, () => { state.realClicks += 1; state.open = true; });
-  const both = [decoy, real];
+  };
+  const chip = {
+    innerText: async () => "Think",
+    getAttribute: async (name: string) => name === "data-state" ? "closed" : null,
+    evaluate: async () => ({
+      pending: false, inert: false, disabled: false,
+      selectedEffort: null, ariaLabel: null,
+      text: "Think", dataState: "closed",
+      navigationTarget: null, inModelPicker: true,
+      ariaHaspopup: null, rect: { x: 937, y: 454, width: 90, height: 36 },
+    }),
+    click: async () => { state.chipClicks += 1; },
+    page: () => page,
+  };
+  const both = [chip, trigger];
+  const composer = {
+    evaluate: async (fn: (el: unknown) => unknown) =>
+      String(fn).includes("activeElement") ? state.composerFocused : true,
+    click: async () => { state.composerClicks += 1; state.composerFocused = true; },
+    focus: async () => { state.composerFocused = true; },
+  };
   const page = {
     locator: () => ({
       count: async () => both.length,
@@ -3127,12 +3150,19 @@ test("Think picker ignores decoy button labelled 6 before real picker", async ()
   };
   const container = {
     page: () => page,
-    getByRole: () => ({ filter: () => ({ count: async () => 0, first: () => real }) }),
+    locator: (selector: unknown) => String(selector).includes("prompt-textarea")
+      ? { count: async () => 1, first: () => composer,
+          filter: () => ({ count: async () => 1, first: () => composer }) }
+      : { count: async () => 0, first: () => trigger },
+    getByRole: () => ({ filter: () => ({ count: async () => 0, first: () => trigger }) }),
   };
   await setChatGptThinkMode(container as never, true);
-  expect(state.decoyClicks).toBe(0);
-  expect(state.realClicks).toBe(1);
+  expect(state.chipClicks).toBe(0);
+  expect(state.triggerClicks).toBe(1);
   expect(state.checked.Think).toBe(true);
+  expect(state.effort).toBe("medium");
+  expect(state.composerClicks).toBe(1);
+  expect(state.composerFocused).toBe(true);
 });
 
 test("Think menu-open failure is bounded with inventory, not stage timeout", async () => {

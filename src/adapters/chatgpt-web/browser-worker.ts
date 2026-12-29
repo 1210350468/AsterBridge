@@ -1387,15 +1387,18 @@ export async function findComposerPickerButton(
 }
 
 /**
- * Strict picker-trigger validation/ranking. Observed 2026-12-29: the
- * first [data-composer-model-picker] button match was a decoy labelled
- * "6" (selectedEffort=none) while the real Think button sat visible in
- * the same picker; clicking the decoy opened no menu and effort
- * selection burned the full 120s stage timeout. A candidate is only
- * validated by aria-label "Select ChatGPT model",
- * data-composer-navigation-target="reasoning", or exact mode text
- * (Think/Instant/Luna/Default/Fast) inside the picker; in-picker
- * mode-text outranks attribute-only matches elsewhere. Unvalidated or
+ * Strict picker-trigger validation/ranking. Observed 2026-12-29 trace
+ * aa5820f7da8d: the button labelled "6" IS the real picker trigger — it
+ * alone carries aria-label "Select ChatGPT model",
+ * data-composer-navigation-target="reasoning",
+ * data-selected-reasoning-effort and aria-haspopup="menu" inside
+ * [data-composer-model-picker]. The exact-text "Think" button beside it
+ * is a mode label/chip with none of those attributes; clicking it opens
+ * no menu. Scoring is therefore additive over the stable attributes,
+ * with exact mode text only a small bonus/tie-breaker, never enough to
+ * outrank the attribute combo. A candidate is validated by the
+ * aria-label, the reasoning navigation target, or exact mode text
+ * (Think/Instant/Luna/Default/Fast) inside the picker. Unvalidated or
  * tied candidates are never clicked.
  */
 export function modelPickerCandidateScore(
@@ -1404,11 +1407,17 @@ export function modelPickerCandidateScore(
   const modeText = /^(think|instant|luna|default|fast)$/i.test(state.text.trim());
   const selectLabel = /^select chatgpt model$/i.test((state.ariaLabel ?? "").trim());
   const reasoningTarget = state.navigationTarget === "reasoning";
-  if (state.inModelPicker && modeText) return 100;
-  if (state.inModelPicker && (selectLabel || reasoningTarget)) return 90;
-  if (modeText && (selectLabel || reasoningTarget)) return 80;
-  if (selectLabel || reasoningTarget) return 50;
-  return 0;
+  if (!selectLabel && !reasoningTarget && !(modeText && state.inModelPicker)) {
+    return 0;
+  }
+  let score = 0;
+  if (selectLabel) score += 30;
+  if (reasoningTarget) score += 30;
+  if (state.selectedEffort !== null) score += 20;
+  if (state.ariaHaspopup === "menu" || state.ariaHaspopup === "true") score += 15;
+  if (state.inModelPicker) score += 15;
+  if (modeText) score += 10;
+  return score;
 }
 
 function modelPickerCandidateSummary(
@@ -1524,6 +1533,71 @@ export async function setChatGptThinkModeViaModelMenu(
   }
 }
 
+/**
+ * Effort selection clicks the picker/menu, which moves focus out of the
+ * composer textbox; prompt attachment then types into a deactivated
+ * editor (user-observed 2026-12-29). After effort selection — success
+ * or already-on — click/focus the composer again and verify it owns
+ * document.activeElement before prompt attachment. Best-effort: a
+ * refocus failure is logged, not fatal, since attachPrompt re-resolves
+ * and focuses the composer itself.
+ */
+export async function refocusChatGptComposer(
+  composerForm: Locator,
+): Promise<boolean> {
+  const page = typeof composerForm.page === "function"
+    ? composerForm.page() as Page
+    : undefined;
+  const roots: Locator[] = [];
+  if (typeof composerForm.locator === "function") roots.push(composerForm);
+  if (page && typeof page.locator === "function") {
+    roots.push(page as unknown as Locator);
+  }
+  let composer: Locator | undefined;
+  for (const root of roots) {
+    const scope = root.locator(CHATGPT_COMPOSER_SELECTOR);
+    if (!scope || typeof scope.count !== "function") continue;
+    const visible = typeof scope.filter === "function"
+      ? scope.filter({ visible: true })
+      : scope;
+    if (await visible.count().catch(() => 0) !== 1) continue;
+    const candidate = visible.first();
+    // Validate it really is the textbox, not another composer control a
+    // broad selector happened to match.
+    let isTextbox = false;
+    if (typeof candidate.evaluate === "function") {
+      isTextbox = await candidate.evaluate((element: Element) => {
+        const el = element as HTMLElement;
+        return el.id === "prompt-textarea"
+          || el.getAttribute("data-testid") === "prompt-textarea"
+          || el.getAttribute("role") === "textbox"
+          || el.isContentEditable;
+      }).catch(() => false) === true;
+    } else {
+      isTextbox = await candidate.getAttribute?.("role")?.catch(() => null) === "textbox"
+        || await candidate.getAttribute?.("contenteditable")?.catch(() => null) === "true";
+    }
+    if (isTextbox) { composer = candidate; break; }
+  }
+  if (!composer) {
+    console.warn(
+      "[chatgpt-web] composer refocus after effort selection focused=false "
+      + "(no unique composer textbox found)");
+    return false;
+  }
+  await composer.click({ timeout: 2_000 }).catch(() => {});
+  await composer.focus({ timeout: 2_000 }).catch(() => {});
+  let focused = false;
+  if (typeof composer.evaluate === "function") {
+    focused = await composer.evaluate((element: Element) =>
+      element === document.activeElement
+      || element.contains(document.activeElement)).catch(() => false) === true;
+  }
+  console.info(
+    `[chatgpt-web] composer refocus after effort selection focused=${focused}`);
+  return focused;
+}
+
 export async function setChatGptThinkMode(
   composerForm: Locator,
   enabled: boolean,
@@ -1538,6 +1612,7 @@ export async function setChatGptThinkMode(
     const state = await waitForModelPickerReady(picker);
     if (pickerEffortMatches(state.selectedEffort, enabled) === true) {
       await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+      await refocusChatGptComposer(composerForm);
       return;
     }
     const result = await setChatGptThinkModeViaMenuTrigger(
@@ -1548,6 +1623,7 @@ export async function setChatGptThinkMode(
         `ChatGPT Think mode selection failed via model picker: ${result.detail}`);
     }
     await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+    await refocusChatGptComposer(composerForm);
     return;
   }
   const control = await findComposerPickerButton(composerForm, "Think");
@@ -1572,6 +1648,7 @@ export async function setChatGptThinkMode(
         }
       }
       await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+      await refocusChatGptComposer(composerForm);
       return;
     }
     // Current shell: model-picker menu trigger (data-state / aria-haspopup
@@ -1591,6 +1668,7 @@ export async function setChatGptThinkMode(
           `ChatGPT Think mode selection failed via model picker: ${result.detail}`);
       }
       await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+      await refocusChatGptComposer(composerForm);
       return;
     }
     throw new Error(
@@ -1603,6 +1681,7 @@ export async function setChatGptThinkMode(
     for (const label of ["Instant", "Luna", "Default"]) {
       if (await findComposerPickerButton(composerForm, label).catch(() => undefined)) {
         await captureDiagnostic?.("luna-default-confirmed");
+        await refocusChatGptComposer(composerForm);
         return;
       }
     }
@@ -1612,6 +1691,7 @@ export async function setChatGptThinkMode(
     composerForm, enabled, captureDiagnostic);
   if (menuResult.ok) {
     await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+    await refocusChatGptComposer(composerForm);
     return;
   }
   if (enabled) {
@@ -1620,6 +1700,7 @@ export async function setChatGptThinkMode(
       + `(no inline Think button; model selector menu: ${menuResult.detail})`);
   }
   await captureDiagnostic?.("luna-default-confirmed");
+  await refocusChatGptComposer(composerForm);
 }
 
 export const browserStageTimeouts = {
@@ -3220,6 +3301,7 @@ export class ChatGptBrowserWorker {
       }
       await captureDiagnostic?.("effort-selected");
       await page.keyboard.press("Escape");
+      await refocusChatGptComposer(composerForm);
       return mode;
     }
     const selected = await effortChoice.getAttribute("aria-checked");
@@ -3229,6 +3311,7 @@ export class ChatGptBrowserWorker {
     if (selected === "true") {
       await captureDiagnostic?.("effort-selected");
       await page.keyboard.press("Escape");
+      await refocusChatGptComposer(composerForm);
       return mode;
     }
     await throwIfChatGptRateLimitDialog(page);
@@ -3253,6 +3336,7 @@ export class ChatGptBrowserWorker {
       if (confirmed === "true") {
         await captureDiagnostic?.("effort-selected");
         await page.keyboard.press("Escape");
+        await refocusChatGptComposer(composerForm);
         return mode;
       }
       if (confirmed !== "false") {
