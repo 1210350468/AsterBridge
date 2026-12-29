@@ -1984,8 +1984,13 @@ test("Think picker outside the composer container is found via the model-picker 
   };
   const page = {
     locator: (selector: string) => {
-      expect(selector).toBe("[data-composer-model-picker] button");
+      if (selector !== "[data-composer-model-picker] button") {
+        // Stable-attribute picker scopes miss in this shell variant.
+        return { count: async () => 0, first: () => trigger };
+      }
       return {
+        count: async () => 1,
+        first: () => trigger,
         filter: (options: { hasText?: RegExp; visible?: boolean }) => options.hasText
           ? { filter: () => ({ count: async () => 1, first: () => trigger }) }
           : { count: async () => 1, first: () => trigger },
@@ -2979,6 +2984,85 @@ test("visible reasoning keeps the browser turn healthy before final assistant ma
   };
   expect(health.update(reasoning, 1_000)).toBeUndefined();
   expect(health.update(reasoning, 10_000)).toBeUndefined();
+});
+
+test("Think picker waits out pending/inert, found by stable attrs, verifies selected effort", async () => {
+  // Observed 2026-12-29: button text "Think", aria-label "Select ChatGPT
+  // model", data-selected-reasoning-effort="none", ancestor
+  // in-data-[model-picker-pending=true]:[interactivity:inert]; exact-text
+  // lookup missed and clicks timed out while pending.
+  let pendingPolls = 0;
+  const state = { open: false, effort: "none", checked: { Instant: true, Think: false } };
+  const items = ["Instant", "Think"].map(label => ({
+    innerText: async () => label,
+    getAttribute: async (name: string) =>
+      name === "aria-checked" ? String(state.checked[label as "Instant" | "Think"]) : null,
+    click: async () => {
+      state.checked = { Instant: label === "Instant", Think: label === "Think" };
+      state.effort = label === "Think" ? "medium" : "none";
+      state.open = false;
+    },
+  }));
+  const trigger = {
+    innerText: async () => "Think",
+    getAttribute: async (name: string) => name === "data-state"
+      ? (state.open ? "open" : "closed")
+      : name === "data-selected-reasoning-effort" ? state.effort
+      : name === "aria-label" ? "Select ChatGPT model" : null,
+    evaluate: async () => {
+      pendingPolls += 1;
+      const pending = pendingPolls <= 3;
+      return {
+        pending, inert: pending, disabled: false,
+        selectedEffort: state.effort, ariaLabel: "Select ChatGPT model",
+        text: "Think", dataState: state.open ? "open" : "closed",
+      };
+    },
+    click: async () => {
+      if (pendingPolls <= 3) throw new Error("click while pending/inert");
+      state.open = true;
+    },
+    page: () => page,
+  };
+  const page = {
+    locator: (selector: string) => selector.includes("data-composer-navigation-target")
+      ? { count: async () => 1, first: () => trigger }
+      : { count: async () => 0, first: () => trigger },
+    getByRole: (role: string) => ({
+      filter: () => role === "menuitemradio" && state.open
+        ? { count: async () => items.length, nth: (i: number) => items[i], first: () => items[0] }
+        : { count: async () => 0, nth: () => items[0], first: () => items[0] },
+    }),
+    keyboard: { press: async () => { state.open = false; } },
+  };
+  const container = {
+    page: () => page,
+    getByRole: () => ({ filter: () => ({ count: async () => 0, first: () => trigger }) }),
+  };
+  const checkpoints: string[] = [];
+  await setChatGptThinkMode(container as never, true,
+    async checkpoint => { checkpoints.push(checkpoint); });
+  expect(state.checked.Think).toBe(true);
+  expect(state.effort).toBe("medium");
+  expect(checkpoints).toEqual(["think-enabled"]);
+
+  // Already on (selected effort medium): no menu open needed.
+  let clicks = 0;
+  const readyTrigger = {
+    ...trigger,
+    evaluate: async () => ({
+      pending: false, inert: false, disabled: false,
+      selectedEffort: "medium", ariaLabel: "Select ChatGPT model",
+      text: "Think", dataState: "closed",
+    }),
+    click: async () => { clicks += 1; },
+  };
+  const readyPage = {
+    ...page,
+    locator: () => ({ count: async () => 1, first: () => readyTrigger }),
+  };
+  await setChatGptThinkMode({ page: () => readyPage } as never, true);
+  expect(clicks).toBe(0);
 });
 
 test("picker trigger click retries once after a DOM detach", async () => {

@@ -1130,13 +1130,104 @@ async function closeThinkMenu(page: Page, trigger?: Locator): Promise<void> {
  * with a collapsed 0x0 viewport: "element was detached from the DOM,
  * retrying" until the click timed out). The locator re-resolves on retry.
  */
+export interface ChatGptModelPickerState {
+  pending: boolean;
+  inert: boolean;
+  disabled: boolean;
+  selectedEffort: string | null;
+  ariaLabel: string | null;
+  text: string;
+  dataState: string | null;
+}
+
+export async function readModelPickerState(
+  trigger: Locator,
+): Promise<ChatGptModelPickerState> {
+  let evaluated: Partial<ChatGptModelPickerState> | undefined;
+  if (typeof trigger.evaluate === "function") {
+    const result = await trigger.evaluate((element: Element) => {
+      const el = element as HTMLElement & { inert?: boolean };
+      const pendingRoot = el.closest('[data-model-picker-pending="true"]');
+      let interactivity: string | undefined;
+      try {
+        interactivity = (getComputedStyle(el) as CSSStyleDeclaration
+          & { interactivity?: string }).interactivity;
+      } catch { /* computed style unavailable */ }
+      return {
+        pending: Boolean(pendingRoot),
+        inert: Boolean(el.inert || el.closest("[inert]")
+          || interactivity === "inert"),
+        disabled: Boolean((el as HTMLButtonElement).disabled
+          || el.getAttribute("aria-disabled") === "true"),
+        selectedEffort: el.getAttribute("data-selected-reasoning-effort"),
+        ariaLabel: el.getAttribute("aria-label"),
+        text: (el.textContent ?? "").replace(/\s+/g, " ").trim(),
+        dataState: el.getAttribute("data-state"),
+      };
+    }).catch(() => undefined);
+    if (result && typeof result === "object") evaluated = result;
+  }
+  return {
+    pending: evaluated?.pending ?? false,
+    inert: evaluated?.inert ?? false,
+    disabled: evaluated?.disabled ?? false,
+    selectedEffort: evaluated?.selectedEffort
+      ?? await trigger.getAttribute?.("data-selected-reasoning-effort")?.catch(() => null) ?? null,
+    ariaLabel: evaluated?.ariaLabel
+      ?? await trigger.getAttribute?.("aria-label")?.catch(() => null) ?? null,
+    text: evaluated?.text ?? await locatorText(trigger).catch(() => ""),
+    dataState: evaluated?.dataState
+      ?? await trigger.getAttribute?.("data-state")?.catch(() => null) ?? null,
+  };
+}
+
+/**
+ * The current shell marks the picker subtree
+ * `in-data-[model-picker-pending=true]:[interactivity:inert]` while the
+ * model list loads: the button is visible with a real rect, but inert, so
+ * Playwright clicks time out waiting for it to receive events and the
+ * button may re-render (detach) when pending clears. Wait for pending /
+ * inert to clear (bounded) before clicking, logging state transitions.
+ */
+export async function waitForModelPickerReady(
+  trigger: Locator,
+  timeoutMs = 15_000,
+): Promise<ChatGptModelPickerState> {
+  const deadline = Date.now() + timeoutMs;
+  let state = await readModelPickerState(trigger);
+  let lastKey = "";
+  for (;;) {
+    const key = `${state.pending}|${state.inert}|${state.disabled}|`
+      + `${state.selectedEffort}|${state.text}|${state.dataState}`;
+    if (key !== lastKey) {
+      lastKey = key;
+      console.info(
+        `[chatgpt-web] model picker state pending=${state.pending} `
+        + `inert=${state.inert} disabled=${state.disabled} `
+        + `selectedEffort=${state.selectedEffort} `
+        + `label=${JSON.stringify(state.text)} dataState=${state.dataState}`);
+    }
+    if (!state.pending && !state.inert && !state.disabled) return state;
+    if (Date.now() >= deadline) {
+      console.warn(
+        "[chatgpt-web] model picker still pending/inert after "
+        + `${timeoutMs}ms; attempting click anyway`);
+      return state;
+    }
+    await sleepMs(250);
+    state = await readModelPickerState(trigger);
+  }
+}
+
 export async function clickPickerTrigger(trigger: Locator): Promise<void> {
+  await waitForModelPickerReady(trigger);
   try {
     await trigger.click({ timeout: 5_000 });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (!/detached|not attached|Timeout/i.test(message)) throw error;
     await sleepMs(750);
+    await waitForModelPickerReady(trigger);
     await trigger.click({ timeout: 5_000 });
   }
 }
@@ -1190,6 +1281,10 @@ export async function setChatGptThinkModeViaMenuTrigger(
   const verifyDeadline = Date.now() + 3_000;
   let verified = false;
   while (Date.now() < verifyDeadline && !verified) {
+    const pickerState = await readModelPickerState(trigger).catch(() => undefined);
+    if (pickerState
+      && pickerEffortMatches(pickerState.selectedEffort, enabled) === true
+      && !pickerState.pending) verified = true;
     const triggerText = await locatorText(trigger).catch(() => "");
     if (enabled && /^think$/i.test(triggerText)
       && thinkMenuItemState(item) === "true") verified = true;
@@ -1259,6 +1354,59 @@ export async function findComposerPickerButton(
 }
 
 /**
+ * Locate the model-picker trigger by stable attributes. Visible text and
+ * accessible name vary with mode/pending state (observed: text "Think",
+ * aria-label "Select ChatGPT model",
+ * data-selected-reasoning-effort="none",
+ * data-composer-navigation-target="reasoning"), and exact-text lookup
+ * intermittently misses while pending. No visible filter first: an inert
+ * pending button can fail visibility/actionability checks despite a real
+ * rect; uniqueness is still enforced.
+ */
+export async function findModelPickerTrigger(
+  composerForm: Locator,
+): Promise<Locator | undefined> {
+  const selectors = [
+    'button[data-composer-navigation-target="reasoning"]',
+    'button[aria-label="Select ChatGPT model"]',
+    "[data-composer-model-picker] button",
+  ];
+  const roots: Locator[] = [];
+  const page = typeof composerForm.page === "function"
+    ? composerForm.page() as Page
+    : undefined;
+  if (page && typeof page.locator === "function") roots.push(page as unknown as Locator);
+  if (typeof composerForm.locator === "function") roots.push(composerForm);
+  for (const root of roots) {
+    for (const selector of selectors) {
+      const scope = root.locator(selector);
+      const count = await scope.count().catch(() => 0);
+      if (count > 1 && selector !== "[data-composer-model-picker] button") {
+        throw new Error(`ChatGPT exposed ${count} model picker triggers (${selector})`);
+      }
+      if (count === 1) return scope.first();
+    }
+  }
+  return undefined;
+}
+
+/** data-selected-reasoning-effort values meaning Think is on/off. */
+export function pickerEffortMatches(
+  selectedEffort: string | null,
+  enabled: boolean,
+): boolean | undefined {
+  if (!selectedEffort) return undefined;
+  const value = selectedEffort.trim().toLowerCase();
+  if (["none", "instant", "off", "default", "fast", "luna"].includes(value)) {
+    return !enabled;
+  }
+  if (["think", "medium", "high", "extra-high", "extra_high", "pro"].includes(value)) {
+    return enabled;
+  }
+  return undefined;
+}
+
+/**
  * Fallback for narrow viewports where ChatGPT collapses the Think toggle
  * into the "Select ChatGPT model" menu.
  */
@@ -1296,6 +1444,27 @@ export async function setChatGptThinkMode(
   enabled: boolean,
   captureDiagnostic?: (checkpoint: string) => Promise<void>,
 ): Promise<void> {
+  // Stable-attribute picker first: exact-text lookup intermittently
+  // misses while the picker is pending/inert, and the trigger label is
+  // not proof of state (label "Think" with
+  // data-selected-reasoning-effort="none" means Think is off).
+  const picker = await findModelPickerTrigger(composerForm).catch(() => undefined);
+  if (picker) {
+    const state = await waitForModelPickerReady(picker);
+    if (pickerEffortMatches(state.selectedEffort, enabled) === true) {
+      await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+      return;
+    }
+    const result = await setChatGptThinkModeViaMenuTrigger(
+      picker, enabled, captureDiagnostic,
+      typeof composerForm.page === "function" ? composerForm.page() : undefined);
+    if (!result.ok) {
+      throw new Error(
+        `ChatGPT Think mode selection failed via model picker: ${result.detail}`);
+    }
+    await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+    return;
+  }
   const control = await findComposerPickerButton(composerForm, "Think");
   if (control) {
     const pressed = await control.getAttribute("aria-pressed");
