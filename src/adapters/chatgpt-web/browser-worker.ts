@@ -993,56 +993,233 @@ export function resolveChatGptWebMultipartStagingMode(
 }
 
 /**
+ * Think selection across ChatGPT shell variants:
+ * - old shell: inline Think toggle with aria-pressed;
+ * - narrow viewport: Think entry inside the "Select ChatGPT model" menu;
+ * - current shell: composer model-picker button labelled with the mode
+ *   (e.g. text "Think", data-state="closed", no aria-pressed) that opens
+ *   a menu of modes (Think / Instant / ...). The button label appears to
+ *   show the current mode, but that is not proven, so enabling always
+ *   opens the menu and selects/confirms the Think entry rather than
+ *   trusting the label alone.
+ */
+export interface ChatGptThinkMenuItemInventory {
+  role: string;
+  text: string;
+  ariaPressed: string | null;
+  ariaChecked: string | null;
+  ariaSelected: string | null;
+  dataState: string | null;
+}
+
+interface ThinkMenuItem extends ChatGptThinkMenuItemInventory {
+  locator: Locator;
+}
+
+const sleepMs = (ms: number): Promise<void> =>
+  new Promise(resolveSleep => setTimeout(resolveSleep, ms));
+
+async function locatorText(locator: Locator): Promise<string> {
+  const candidate = locator as Locator & {
+    innerText?: () => Promise<string>;
+    textContent?: () => Promise<string | null>;
+  };
+  try {
+    const text = candidate.innerText
+      ? await candidate.innerText()
+      : candidate.textContent
+        ? await candidate.textContent()
+        : null;
+    if (text?.trim()) return text.replace(/\s+/g, " ").trim();
+  } catch { /* fall through to aria-label */ }
+  return (await locator.getAttribute?.("aria-label")?.catch(() => null))?.trim() ?? "";
+}
+
+function thinkMenuItemState(item: ChatGptThinkMenuItemInventory): string | null {
+  return item.ariaPressed ?? item.ariaChecked ?? item.ariaSelected
+    ?? (item.dataState === "checked" || item.dataState === "on" ? "true"
+      : item.dataState === "unchecked" || item.dataState === "off" ? "false" : null);
+}
+
+async function collectThinkMenuItems(page: Page): Promise<ThinkMenuItem[]> {
+  const items: ThinkMenuItem[] = [];
+  const seen = new Set<string>();
+  for (const role of ["menuitemcheckbox", "menuitemradio", "menuitem", "option", "button"] as const) {
+    let locator: Locator;
+    try {
+      locator = page.getByRole(role).filter({ visible: true });
+    } catch { continue; }
+    const count = await locator.count().catch(() => 0);
+    for (let index = 0; index < Math.min(count, 40); index += 1) {
+      const itemLocator = typeof locator.nth === "function" ? locator.nth(index) : locator.first();
+      const text = (await locatorText(itemLocator)).slice(0, 120);
+      // Plain buttons outside a menu are composer controls, not menu
+      // entries; only keep buttons whose text names a mode.
+      if (role === "button" && !/\b(think|instant|luna|default|fast)\b/i.test(text)) continue;
+      const key = `${role}:${text}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({
+        locator: itemLocator,
+        role,
+        text,
+        ariaPressed: await itemLocator.getAttribute?.("aria-pressed")?.catch(() => null) ?? null,
+        ariaChecked: await itemLocator.getAttribute?.("aria-checked")?.catch(() => null) ?? null,
+        ariaSelected: await itemLocator.getAttribute?.("aria-selected")?.catch(() => null) ?? null,
+        dataState: await itemLocator.getAttribute?.("data-state")?.catch(() => null) ?? null,
+      });
+    }
+  }
+  return items;
+}
+
+export function selectThinkMenuItem(
+  items: readonly ChatGptThinkMenuItemInventory[],
+  enabled: boolean,
+): number {
+  const normalized = items.map(item => item.text.replace(/\s+/g, " ").trim().toLowerCase());
+  if (enabled) {
+    let index = normalized.findIndex(text => text === "think");
+    if (index >= 0) return index;
+    index = normalized.findIndex(text =>
+      /\bthink\b/.test(text) && !/\b(instant|luna|default|fast)\b/.test(text));
+    if (index >= 0) return index;
+    // Legacy narrow-menu fallback exposed a single stateful entry with no
+    // readable text; treat it as the Think entry.
+    const stateful = items
+      .map((item, itemIndex) => ({ item, itemIndex }))
+      .filter(({ item }) => !item.text && thinkMenuItemState(item) !== null);
+    return stateful.length === 1 ? stateful[0]!.itemIndex : -1;
+  }
+  for (const label of ["instant", "default", "luna", "fast"]) {
+    const index = normalized.findIndex(text => text === label);
+    if (index >= 0) return index;
+  }
+  return normalized.findIndex(text =>
+    /\b(instant|default|luna|fast)\b/.test(text) && !/\bthink\b/.test(text));
+}
+
+function thinkInventorySummary(items: readonly ChatGptThinkMenuItemInventory[]): string {
+  if (items.length === 0) return "menu inventory: []";
+  const summary = items.slice(0, 20).map(item =>
+    `${item.role}:${JSON.stringify(item.text)}`
+    + `[pressed=${item.ariaPressed} checked=${item.ariaChecked} `
+    + `selected=${item.ariaSelected} data-state=${item.dataState}]`).join(", ");
+  return `menu inventory: ${summary}`.slice(0, 1_500);
+}
+
+async function closeThinkMenu(page: Page, trigger?: Locator): Promise<void> {
+  const state = trigger
+    ? await trigger.getAttribute?.("data-state")?.catch(() => null) ?? null
+    : null;
+  const expanded = trigger
+    ? await trigger.getAttribute?.("aria-expanded")?.catch(() => null) ?? null
+    : null;
+  if (state === "closed" || expanded === "false") return;
+  await page.keyboard.press("Escape").catch(() => {});
+}
+
+/**
+ * Open a model-picker/menu trigger and drive the Think/Instant entry to
+ * the requested mode. Returns the menu inventory on failure so callers can
+ * surface it in the error/diagnostic instead of a bare "not available".
+ */
+export async function setChatGptThinkModeViaMenuTrigger(
+  trigger: Locator,
+  enabled: boolean,
+  captureDiagnostic?: (checkpoint: string) => Promise<void>,
+  knownPage?: Page,
+): Promise<{ ok: boolean; inventory: ChatGptThinkMenuItemInventory[]; detail: string }> {
+  const page = knownPage ?? trigger.page();
+  await trigger.click({ timeout: 5_000 });
+  let items: ThinkMenuItem[] = [];
+  const deadline = Date.now() + 5_000;
+  while (Date.now() < deadline) {
+    items = await collectThinkMenuItems(page);
+    if (items.length > 0) break;
+    await sleepMs(100);
+  }
+  const inventory = items.map(({ locator: _locator, ...rest }) => rest);
+  const index = selectThinkMenuItem(items, enabled);
+  if (index < 0) {
+    await captureDiagnostic?.("think-menu-failed").catch(() => {});
+    await closeThinkMenu(page, trigger);
+    return {
+      ok: false,
+      inventory,
+      detail: `no ${enabled ? "Think" : "Instant/default"} entry; ${thinkInventorySummary(inventory)}`,
+    };
+  }
+  const item = items[index]!;
+  const target = enabled ? "true" : "false";
+  // For the Instant/default entry, a checked state means Think is off.
+  const itemTarget = enabled ? target : "true";
+  if (thinkMenuItemState(item) !== itemTarget || !item.text) {
+    if (!(thinkMenuItemState(item) === itemTarget)) {
+      await item.locator.click({ timeout: 5_000 });
+    }
+  }
+  // Verify: trigger label shows the selected mode, or the entry reports
+  // the target state, or the menu closed after selection.
+  const verifyDeadline = Date.now() + 3_000;
+  let verified = false;
+  while (Date.now() < verifyDeadline && !verified) {
+    const triggerText = await locatorText(trigger).catch(() => "");
+    if (enabled && /^think$/i.test(triggerText)
+      && thinkMenuItemState(item) === "true") verified = true;
+    else if (!enabled && triggerText && !/^think$/i.test(triggerText)
+      && /\b(instant|luna|default|fast)\b/i.test(triggerText)) verified = true;
+    else {
+      const refreshed = await collectThinkMenuItems(page).catch(() => []);
+      const refreshedIndex = selectThinkMenuItem(refreshed, enabled);
+      const refreshedItem = refreshedIndex >= 0 ? refreshed[refreshedIndex] : undefined;
+      if (refreshedItem && thinkMenuItemState(refreshedItem) === itemTarget) verified = true;
+      else if (refreshed.length === 0 && triggerText
+        && (enabled ? /^think$/i.test(triggerText) : !/^think$/i.test(triggerText))) {
+        verified = true;
+      } else if (refreshed.length === 0 && !triggerText && item.text) {
+        // Menu closed after clicking a labelled entry: selection accepted.
+        verified = true;
+      }
+    }
+    if (!verified) await sleepMs(100);
+  }
+  if (!verified) {
+    await captureDiagnostic?.("think-menu-failed").catch(() => {});
+    await closeThinkMenu(page, trigger);
+    return {
+      ok: false,
+      inventory,
+      detail: `selection not verified; trigger=${JSON.stringify(await locatorText(trigger).catch(() => ""))}; `
+        + thinkInventorySummary(inventory),
+    };
+  }
+  await closeThinkMenu(page, trigger);
+  return { ok: true, inventory, detail: thinkInventorySummary(inventory) };
+}
+
+/**
  * Fallback for narrow viewports where ChatGPT collapses the Think toggle
- * into the "Select ChatGPT model" menu. Returns false when no usable Think
- * entry exists there. Markup is unproven live; state is read from
- * aria-pressed/aria-checked/aria-selected when present.
+ * into the "Select ChatGPT model" menu.
  */
 export async function setChatGptThinkModeViaModelMenu(
   composerForm: Locator,
   enabled: boolean,
-): Promise<boolean> {
+  captureDiagnostic?: (checkpoint: string) => Promise<void>,
+): Promise<{ ok: boolean; detail: string }> {
   try {
-    const page = composerForm.page();
     const selector = composerForm
       .getByRole("button", { name: /select chatgpt model/i })
       .filter({ visible: true });
-    if (await selector.count() !== 1) return false;
-    await selector.first().click({ timeout: 5_000 });
-    const deadline = Date.now() + 5_000;
-    let item: Locator | undefined;
-    while (Date.now() < deadline && !item) {
-      for (const role of ["menuitemcheckbox", "menuitemradio", "menuitem", "button"] as const) {
-        const candidate = page.getByRole(role, { name: /^think$/i }).filter({ visible: true });
-        if (await candidate.count() === 1) { item = candidate.first(); break; }
-      }
-      if (!item) await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
+    if (await selector.count() !== 1) {
+      return { ok: false, detail: "no Select ChatGPT model button" };
     }
-    if (!item) {
-      await page.keyboard.press("Escape").catch(() => {});
-      return false;
-    }
-    const stateOf = async (): Promise<string | null> =>
-      await item!.getAttribute("aria-pressed")
-      ?? await item!.getAttribute("aria-checked")
-      ?? await item!.getAttribute("aria-selected");
-    const target = enabled ? "true" : "false";
-    let state = await stateOf();
-    if (state !== target) {
-      await item.click({ timeout: 5_000 });
-      const clickDeadline = Date.now() + 3_000;
-      while (Date.now() < clickDeadline) {
-        state = await stateOf().catch(() => null);
-        if (state === target) break;
-        await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
-      }
-    }
-    await page.keyboard.press("Escape").catch(() => {});
-    // No semantic state exposed: a click on the Think entry is the best
-    // available evidence; with state, require it to match.
-    return state === null || state === target;
-  } catch {
-    return false;
+    const result = await setChatGptThinkModeViaMenuTrigger(
+      selector.first(), enabled, captureDiagnostic,
+      typeof composerForm.page === "function" ? composerForm.page() : undefined);
+    return { ok: result.ok, detail: result.detail };
+  } catch (error) {
+    return { ok: false, detail: error instanceof Error ? error.message : String(error) };
   }
 }
 
@@ -1055,46 +1232,80 @@ export async function setChatGptThinkMode(
     .getByRole("button", { name: "Think", exact: true })
     .filter({ visible: true });
   const count = await controls.count();
-  if (count === 0) {
-    // Narrow viewports collapse the inline Think toggle into the model
-    // selector menu; try there before giving up.
-    if (await setChatGptThinkModeViaModelMenu(composerForm, enabled)) {
+  if (count > 1) throw new Error(`ChatGPT exposed ${count} visible Think controls`);
+  if (count === 1) {
+    const control = controls.first();
+    const pressed = await control.getAttribute("aria-pressed");
+    if (pressed === "true" || pressed === "false") {
+      const target = enabled ? "true" : "false";
+      let current: string | null = pressed;
+      if (current !== target) {
+        await control.click();
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          current = await control.getAttribute("aria-pressed");
+          if (current === target) break;
+          if (current !== "true" && current !== "false") {
+            throw new Error("ChatGPT Think control lost its semantic pressed state");
+          }
+          await sleepMs(100);
+        }
+        if (current !== target) {
+          throw new Error(`ChatGPT did not ${enabled ? "enable" : "disable"} Think mode`);
+        }
+      }
       await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
       return;
     }
-    if (enabled) {
-      throw new Error(
-        "ChatGPT Think control is not available on this Luna-only account "
-        + "(no inline Think button and no Think entry in the model selector menu; "
-        + "a narrow browser viewport can collapse it)",
-      );
+    // Current shell: model-picker menu trigger (data-state / aria-haspopup
+    // / inside [data-composer-model-picker]), no aria-pressed.
+    const dataState = await control.getAttribute?.("data-state")?.catch(() => null) ?? null;
+    const hasPopup = await control.getAttribute?.("aria-haspopup")?.catch(() => null) ?? null;
+    const inPicker = typeof control.evaluate === "function"
+      ? await control.evaluate(
+        (element: Element) => Boolean(element.closest("[data-composer-model-picker]")),
+      ).catch(() => false)
+      : false;
+    if (dataState !== null || hasPopup !== null || inPicker) {
+      const result = await setChatGptThinkModeViaMenuTrigger(
+        control, enabled, captureDiagnostic);
+      if (!result.ok) {
+        throw new Error(
+          `ChatGPT Think mode selection failed via model picker: ${result.detail}`);
+      }
+      await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+      return;
     }
-    await captureDiagnostic?.("luna-default-confirmed");
+    throw new Error(
+      "ChatGPT Think control has no semantic pressed state and is not a "
+      + `model-picker menu trigger (data-state=${dataState} aria-haspopup=${hasPopup})`);
+  }
+  // No Think-labelled button. For Luna (Think off), an Instant/Luna picker
+  // label means Think is already off; a Think label is handled above.
+  if (!enabled) {
+    for (const label of ["Instant", "Luna", "Default"]) {
+      const picker = composerForm
+        .getByRole("button", { name: label, exact: true })
+        .filter({ visible: true });
+      if (await picker.count().catch(() => 0) === 1) {
+        await captureDiagnostic?.("luna-default-confirmed");
+        return;
+      }
+    }
+  }
+  // Narrow viewports collapse Think into the model selector menu.
+  const menuResult = await setChatGptThinkModeViaModelMenu(
+    composerForm, enabled, captureDiagnostic);
+  if (menuResult.ok) {
+    await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
     return;
   }
-  if (count !== 1) throw new Error(`ChatGPT exposed ${count} visible Think controls`);
-  const control = controls.first();
-  let pressed = await control.getAttribute("aria-pressed");
-  if (pressed !== "true" && pressed !== "false") {
-    throw new Error("ChatGPT Think control has no semantic pressed state");
+  if (enabled) {
+    throw new Error(
+      "ChatGPT Think control is not available on this Luna-only account "
+      + `(no inline Think button; model selector menu: ${menuResult.detail})`);
   }
-  const target = enabled ? "true" : "false";
-  if (pressed !== target) {
-    await control.click();
-    const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline) {
-      pressed = await control.getAttribute("aria-pressed");
-      if (pressed === target) break;
-      if (pressed !== "true" && pressed !== "false") {
-        throw new Error("ChatGPT Think control lost its semantic pressed state");
-      }
-      await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
-    }
-    if (pressed !== target) {
-      throw new Error(`ChatGPT did not ${enabled ? "enable" : "disable"} Think mode`);
-    }
-  }
-  await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+  await captureDiagnostic?.("luna-default-confirmed");
 }
 
 export const browserStageTimeouts = {
@@ -1707,6 +1918,8 @@ class ChatGptBrowserDiagnostics {
                 role: element.getAttribute("role"),
                 testId: element.getAttribute("data-testid"),
                 ariaExpanded: element.getAttribute("aria-expanded"),
+                ariaPressed: element.getAttribute("aria-pressed"),
+                ariaSelected: element.getAttribute("aria-selected"),
                 ariaChecked: element.getAttribute("aria-checked"),
                 dataState: element.getAttribute("data-state"),
                 dataHighlighted: element.getAttribute("data-highlighted"),
@@ -1736,6 +1949,10 @@ class ChatGptBrowserDiagnostics {
             },
             effortControls: rows(effortControlSelector, 10),
             effortItems: rows(effortItemSelector, 20),
+            thinkMenuItems: rows(
+              '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"]',
+              40,
+            ),
             effortSliders: [...document.querySelectorAll(effortSliderSelector)]
               .filter(rendered)
               .slice(-10)

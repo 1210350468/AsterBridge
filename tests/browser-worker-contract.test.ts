@@ -1882,6 +1882,85 @@ test("Think falls back to the model selector menu at narrow widths", async () =>
   expect(checkpoints).toEqual(["think-enabled"]);
 });
 
+test("Think model-picker menu trigger selects Think/Instant entries", async () => {
+  const makePicker = (initialLabel: string, labels: string[]) => {
+    const state = {
+      label: initialLabel,
+      open: false,
+      checked: Object.fromEntries(labels.map(label => [label, label === initialLabel])),
+      itemClicks: [] as string[],
+      escapes: 0,
+    };
+    const items = labels.map(label => ({
+      innerText: async () => label,
+      getAttribute: async (name: string) =>
+        name === "aria-checked" ? String(state.checked[label]) : null,
+      click: async () => {
+        state.itemClicks.push(label);
+        for (const key of Object.keys(state.checked)) state.checked[key] = key === label;
+        state.label = label;
+        state.open = false;
+      },
+    }));
+    const page = {
+      getByRole: (role: string) => ({
+        filter: () => role === "menuitemradio" && state.open
+          ? { count: async () => items.length, nth: (i: number) => items[i], first: () => items[0] }
+          : { count: async () => 0, nth: () => items[0], first: () => items[0] },
+      }),
+      keyboard: { press: async () => { state.escapes += 1; state.open = false; } },
+    };
+    const trigger = {
+      innerText: async () => state.label,
+      getAttribute: async (name: string) =>
+        name === "data-state" ? (state.open ? "open" : "closed") : null,
+      evaluate: async () => true,
+      click: async () => { state.open = true; },
+      page: () => page,
+    };
+    const container = {
+      page: () => page,
+      getByRole: (_role: string, options: { name: unknown }) => ({
+        filter: () => options.name === state.label
+          ? { count: async () => 1, first: () => trigger }
+          : { count: async () => 0, first: () => trigger },
+      }),
+    };
+    return { state, container };
+  };
+
+  // Enable: picker labelled Think but entry unchecked (label not trusted).
+  const enable = makePicker("Think", ["Instant", "Think"]);
+  enable.state.checked = { Instant: true, Think: false };
+  const checkpoints: string[] = [];
+  await setChatGptThinkMode(enable.container as never, true,
+    async checkpoint => { checkpoints.push(checkpoint); });
+  expect(enable.state.itemClicks).toEqual(["Think"]);
+  expect(enable.state.checked.Think).toBe(true);
+  expect(checkpoints).toEqual(["think-enabled"]);
+
+  // Already correct: Think entry checked, no item click.
+  const already = makePicker("Think", ["Instant", "Think"]);
+  await setChatGptThinkMode(already.container as never, true);
+  expect(already.state.itemClicks).toEqual([]);
+  expect(already.state.escapes).toBe(1);
+
+  // Disable: picker labelled Think, select Instant.
+  const disable = makePicker("Think", ["Instant", "Think"]);
+  await setChatGptThinkMode(disable.container as never, false);
+  expect(disable.state.itemClicks).toEqual(["Instant"]);
+  expect(disable.state.label).toBe("Instant");
+
+  // Missing Think entry: error carries menu inventory + diagnostic.
+  const missing = makePicker("Think", ["Instant"]);
+  const missingCheckpoints: string[] = [];
+  await expect(setChatGptThinkMode(missing.container as never, true,
+    async checkpoint => { missingCheckpoints.push(checkpoint); }))
+    .rejects.toThrow(/menu inventory:.*Instant/);
+  expect(missingCheckpoints).toEqual(["think-menu-failed"]);
+});
+
+
 test("effort selection handles the known ChatGPT rate-limit dialog before keyboard activation", () => {
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
   const selectionStart = workerSource.indexOf("private async selectModelAndEffort");
