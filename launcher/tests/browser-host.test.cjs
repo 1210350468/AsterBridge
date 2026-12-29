@@ -1098,6 +1098,38 @@ test("expiry cancellation preserves a changed owner and a failed cancellation st
   }
 });
 
+test("reaper spares a bootstrap-ready tab with recent page activity despite an old heartbeat", () => {
+  const tab = {
+    id: "tab-active",
+    traceId: "trace_active",
+    helperPid: 666,
+    status: "running",
+    loading: false,
+    bootstrapReady: true,
+    bootstrapDeadlineAt: 100,
+    lastHeartbeatAt: 100,
+    lastActivityAt: 1_000_000,
+    view: { webContents: { isDestroyed: () => false, close() {} } },
+  };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    turnTabs: new Map([[tab.id, tab]]),
+    closedTurnOwners: new Map(),
+    selectedTabId: tab.id,
+    window: { contentView: { removeChildView() {} } },
+    syncViewVisibility() {},
+    snapshot: () => ({ tabs: [] }),
+    publishState() {},
+    writeDescriptor() {},
+    logger: { warn() {}, info() {} },
+  });
+  // Heartbeat is far past the 60s window, but the page was active 1s ago.
+  BrowserHost.prototype.reapExpiredTurnTabs.call(fixture, 1_001_000);
+  assert.equal(fixture.turnTabs.size, 1);
+  // Once activity also goes stale past the window, the tab is reaped.
+  BrowserHost.prototype.reapExpiredTurnTabs.call(fixture, 1_061_000);
+  assert.equal(fixture.turnTabs.size, 0);
+});
+
 test("removing the final turn tab hides an uninitialized idle host instead of exposing gray content", () => {
   const calls = [];
   const tab = {

@@ -342,6 +342,7 @@ class BrowserHost {
       bootstrapReady: false,
       bootstrapDeadlineAt: Date.now() + TURN_TAB_BOOTSTRAP_TIMEOUT_MS,
       lastHeartbeatAt: Date.now(),
+      lastActivityAt: Date.now(),
     };
     this.turnTabs.set(id, tab);
     this.window.contentView.addChildView(view);
@@ -429,6 +430,7 @@ class BrowserHost {
       if (!mainFrame) return;
       tab.url = url;
       tab.loading = true;
+      tab.lastActivityAt = Date.now();
       this.publishState?.(this.snapshot());
     });
     contents.on("did-start-loading", () => {
@@ -437,13 +439,21 @@ class BrowserHost {
     });
     contents.on("did-stop-loading", () => {
       tab.loading = false;
+      tab.lastActivityAt = Date.now();
       tab.url = contents.getURL();
       this.publishState?.(this.snapshot());
     });
     contents.on("did-finish-load", () => {
       tab.url = contents.getURL();
       tab.loading = false;
-      if (tab.url.startsWith(CHATGPT_ORIGIN)) tab.bootstrapReady = true;
+      tab.lastActivityAt = Date.now();
+      if (tab.url.startsWith(CHATGPT_ORIGIN) && tab.bootstrapReady !== true) {
+        tab.bootstrapReady = true;
+        // The heartbeat clock starts when the surface becomes ready, not at
+        // tab creation: prompt preparation before first load must not eat
+        // the helper's heartbeat window and get a healthy turn reaped.
+        tab.lastHeartbeatAt = Date.now();
+      }
       void contents.insertCSS(CHATGPT_VIEWPORT_CSS).catch(() => {});
       const encoded = JSON.stringify(tab.surfaceId);
       void contents.executeJavaScript(`(() => {
@@ -839,7 +849,8 @@ class BrowserHost {
       const bootstrapExpired = tab.bootstrapReady !== true
         && now >= (tab.bootstrapDeadlineAt ?? Number.POSITIVE_INFINITY);
       const heartbeatExpired = tab.bootstrapReady === true
-        && now - (tab.lastHeartbeatAt ?? 0) >= TURN_HEARTBEAT_TIMEOUT_MS;
+        && now - (tab.lastHeartbeatAt ?? 0) >= TURN_HEARTBEAT_TIMEOUT_MS
+        && now - (tab.lastActivityAt ?? 0) >= TURN_HEARTBEAT_TIMEOUT_MS;
       if (!bootstrapExpired && !heartbeatExpired) continue;
       if (tab.expiryCancellation) {
         cancellations.push(tab.expiryCancellation);
@@ -1295,6 +1306,7 @@ class BrowserHost {
         existing.bootstrapDeadlineAt = Date.now() + TURN_TAB_BOOTSTRAP_TIMEOUT_MS;
       }
       existing.lastHeartbeatAt = Date.now();
+      existing.lastActivityAt = Date.now();
       if (!existing.view.webContents.isDestroyed()) {
         existing.view.webContents.setBackgroundThrottling(false);
       }

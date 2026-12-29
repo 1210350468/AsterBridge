@@ -373,6 +373,7 @@ export function createChatGptWebAdapter(
     let tokenSettled = false;
     let activeToken: string | undefined;
     const prepareWith = async (input: CodexParsedRequest) => {
+      const prepareStartedAt = performance.now();
       const turnToken = activeToken ?? await broker.register(
         {
           ...environment,
@@ -403,6 +404,10 @@ export function createChatGptWebAdapter(
           turnCapabilities,
           turnToken,
           compileOptionsFor(input),
+        );
+        console.info(
+          `[chatgpt-web] turn ${traceId} prepare durationMs=${Math.round(performance.now() - prepareStartedAt)}`
+          + ` messages=${input.context.messages.length} chars=${compiled.text.length}`,
         );
         return { ...compiled, release: () => {} };
       } catch (error) {

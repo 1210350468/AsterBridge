@@ -726,3 +726,35 @@ test("keeps large contexts intact in the inline text envelope", () => {
   expect(compiled.text).not.toContain("sha256");
   expect(compiled.text).not.toContain("SHA-256");
 });
+
+test("resumed Luna trim drops hundreds of messages in bulk within budget", () => {
+  const messages: CodexParsedRequest["context"]["messages"] = [
+    { role: "developer", content: "preserve-developer", timestamp: 0 },
+  ];
+  for (let index = 0; index < 300; index += 1) {
+    messages.push({
+      role: index % 2 ? "assistant" : "user",
+      content: index % 2
+        ? [{ type: "text", text: `history-${index} ${"word ".repeat(400)}` }]
+        : `history-${index} ${"word ".repeat(400)}`,
+      timestamp: index + 1,
+    } as never);
+  }
+  messages.push({ role: "user", content: "latest-request", timestamp: 999 });
+  const parsed: CodexParsedRequest = {
+    modelId: CHATGPT_WEB_LUNA_MODEL_ID,
+    context: { systemPrompt: ["preserve-system"], messages },
+    stream: true,
+    options: { reasoning: "low" },
+  };
+  const startedAt = performance.now();
+  const compiled = compileChatGptWebPrompt(
+    parsed, { localToolsEnabled: false, solAvailable: false, proAvailable: false });
+  expect(compiled.trimmedResumeMessages).toBeGreaterThan(200);
+  expect(compiled.text).toContain("latest-request");
+  expect(estimateCompiledChatGptWebInputTokens(compiled, CHATGPT_WEB_LUNA_MODEL_ID))
+    .toBeLessThanOrEqual(27_000);
+  // One-at-a-time rebuild/re-tokenize took >20s at this size; bulk trim is
+  // well under a second. Generous bound to stay non-flaky on slow CI.
+  expect(performance.now() - startedAt).toBeLessThan(5_000);
+});

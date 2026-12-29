@@ -1131,16 +1131,25 @@ export async function setChatGptThinkModeViaMenuTrigger(
   knownPage?: Page,
 ): Promise<{ ok: boolean; inventory: ChatGptThinkMenuItemInventory[]; detail: string }> {
   const page = knownPage ?? trigger.page();
-  await trigger.click({ timeout: 5_000 });
   let items: ThinkMenuItem[] = [];
-  const deadline = Date.now() + 5_000;
-  while (Date.now() < deadline) {
-    items = await collectThinkMenuItems(page);
-    if (items.length > 0) break;
-    await sleepMs(100);
+  let index = -1;
+  // The picker menu intermittently opens without its entries (or does not
+  // open on the first click); one bounded reopen retry before failing.
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    await trigger.click({ timeout: 5_000 });
+    const deadline = Date.now() + 5_000;
+    items = [];
+    while (Date.now() < deadline) {
+      items = await collectThinkMenuItems(page);
+      if (items.length > 0) break;
+      await sleepMs(100);
+    }
+    index = selectThinkMenuItem(items, enabled);
+    if (index >= 0 || attempt === 1) break;
+    await closeThinkMenu(page, trigger);
+    await sleepMs(750);
   }
   const inventory = items.map(({ locator: _locator, ...rest }) => rest);
-  const index = selectThinkMenuItem(items, enabled);
   if (index < 0) {
     await captureDiagnostic?.("think-menu-failed").catch(() => {});
     await closeThinkMenu(page, trigger);
@@ -1199,6 +1208,40 @@ export async function setChatGptThinkModeViaMenuTrigger(
 }
 
 /**
+ * Find a composer picker button by exact label. The current shell renders
+ * the model picker in trailing controls outside the composer's nearest
+ * form/fieldset ancestor, and its accessible name is not always the visible
+ * label, so search the composer container, then exact-text buttons inside
+ * [data-composer-model-picker], then the whole page. Uniqueness is enforced
+ * per scope.
+ */
+export async function findComposerPickerButton(
+  composerForm: Locator,
+  label: string,
+): Promise<Locator | undefined> {
+  const scopes: Locator[] = [
+    composerForm.getByRole("button", { name: label, exact: true }),
+  ];
+  const page = typeof composerForm.page === "function"
+    ? composerForm.page() as Page
+    : undefined;
+  if (page && typeof page.locator === "function") {
+    scopes.push(page.locator("[data-composer-model-picker] button")
+      .filter({ hasText: new RegExp(`^\\s*${label}\\s*$`) }));
+  }
+  if (page && typeof page.getByRole === "function") {
+    scopes.push(page.getByRole("button", { name: label, exact: true }));
+  }
+  for (const scope of scopes) {
+    const visible = scope.filter({ visible: true });
+    const count = await visible.count().catch(() => 0);
+    if (count > 1) throw new Error(`ChatGPT exposed ${count} visible ${label} controls`);
+    if (count === 1) return visible.first();
+  }
+  return undefined;
+}
+
+/**
  * Fallback for narrow viewports where ChatGPT collapses the Think toggle
  * into the "Select ChatGPT model" menu.
  */
@@ -1208,10 +1251,18 @@ export async function setChatGptThinkModeViaModelMenu(
   captureDiagnostic?: (checkpoint: string) => Promise<void>,
 ): Promise<{ ok: boolean; detail: string }> {
   try {
-    const selector = composerForm
+    let selector = composerForm
       .getByRole("button", { name: /select chatgpt model/i })
       .filter({ visible: true });
-    if (await selector.count() !== 1) {
+    if (await selector.count().catch(() => 0) !== 1) {
+      const page = typeof composerForm.page === "function" ? composerForm.page() : undefined;
+      if (page && typeof page.getByRole === "function") {
+        selector = page
+          .getByRole("button", { name: /select chatgpt model/i })
+          .filter({ visible: true });
+      }
+    }
+    if (await selector.count().catch(() => 0) !== 1) {
       return { ok: false, detail: "no Select ChatGPT model button" };
     }
     const result = await setChatGptThinkModeViaMenuTrigger(
@@ -1228,13 +1279,8 @@ export async function setChatGptThinkMode(
   enabled: boolean,
   captureDiagnostic?: (checkpoint: string) => Promise<void>,
 ): Promise<void> {
-  const controls = composerForm
-    .getByRole("button", { name: "Think", exact: true })
-    .filter({ visible: true });
-  const count = await controls.count();
-  if (count > 1) throw new Error(`ChatGPT exposed ${count} visible Think controls`);
-  if (count === 1) {
-    const control = controls.first();
+  const control = await findComposerPickerButton(composerForm, "Think");
+  if (control) {
     const pressed = await control.getAttribute("aria-pressed");
     if (pressed === "true" || pressed === "false") {
       const target = enabled ? "true" : "false";
@@ -1284,10 +1330,7 @@ export async function setChatGptThinkMode(
   // label means Think is already off; a Think label is handled above.
   if (!enabled) {
     for (const label of ["Instant", "Luna", "Default"]) {
-      const picker = composerForm
-        .getByRole("button", { name: label, exact: true })
-        .filter({ visible: true });
-      if (await picker.count().catch(() => 0) === 1) {
+      if (await findComposerPickerButton(composerForm, label).catch(() => undefined)) {
         await captureDiagnostic?.("luna-default-confirmed");
         return;
       }
@@ -4262,7 +4305,6 @@ export class ChatGptBrowserWorker {
     if (launcherReused && !turn.prepareResume) {
       throw new Error("Launcher reused a ChatGPT conversation without a continuation prompt");
     }
-    if (!externalHost) await turn.onPreparedSelected?.(launcherReused);
     let terminal: "completed" | "failed" | "aborted" = "completed";
     let terminalMessage: string | undefined;
     let originalError: unknown;
@@ -4295,8 +4337,14 @@ export class ChatGptBrowserWorker {
       });
     };
     try {
+      // Heartbeat from lease acquisition, not after prompt preparation:
+      // preparation of a large resumed chat can take most of the launcher's
+      // 60s heartbeat window, and the reaper killed healthy turns whose
+      // first heartbeat was still an interval away when the page loaded.
+      sendHeartbeat();
       heartbeatTimer = setInterval(sendHeartbeat, LAUNCHER_TURN_HEARTBEAT_INTERVAL_MS);
       heartbeatTimer.unref?.();
+      if (!externalHost) await turn.onPreparedSelected?.(launcherReused);
       return await this.runBrowserTurn(turn, surfaceId, undefined, {
         externalHost,
         previewEnabled: externalHost === "roxybrowser" && lease.previewEnabled === true,

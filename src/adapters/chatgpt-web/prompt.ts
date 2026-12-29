@@ -295,6 +295,32 @@ function messageEnvelope(
   return { role: message.role, content: inputContent(message.content, images, budget) };
 }
 
+interface MessageTrimCost {
+  tokens: number;
+  jsonBytes: number;
+  images: number;
+}
+
+/**
+ * Approximate per-message transport cost, computed once per message so history
+ * trimming can drop a whole batch at a time. Rebuilding and re-tokenizing the
+ * full prompt after dropping a single message is O(n^2): a resumed chat
+ * trimming ~250 messages took tens of seconds before the browser page stage.
+ * Callers verify the exact compiled prompt after each batch and drop more if
+ * the approximation (image-cap effects, JSON nesting) under-saved.
+ */
+function messageTrimCost(message: CodexMessage, modelId: string): MessageTrimCost {
+  const images: ChatGptWebPromptImage[] = [];
+  const envelopeJson = JSON.stringify(
+    messageEnvelope(message, images, { seen: 0, dropped: 0 }),
+  );
+  return {
+    tokens: estimateTokens(envelopeJson, modelId),
+    jsonBytes: chatGptPromptJsonBytes(envelopeJson),
+    images: images.length,
+  };
+}
+
 type MultipartContextRecord =
   | { kind: "system"; system_index: number; content: string }
   | { kind: "message"; message_index: number; message: Record<string, unknown> };
@@ -580,9 +606,17 @@ export function compileChatGptWebPrompt(
       return plain.trim() === OPAQUE_COMPACTION_NOTE
         || plain.trimStart().startsWith("<environment_context>");
     };
-    let entries = sourceMessages.map((message, index) => ({ message, index }));
+    const trimStartedAt = performance.now();
+    let entries = sourceMessages.map((message, index) => ({
+      message,
+      index,
+      protected: isProtected(message, index),
+      cost: undefined as MessageTrimCost | undefined,
+    }));
     let trimmedResumeMessages = 0;
+    let trimBuilds = 0;
     const buildTrimmed = (): CompiledChatGptWebPrompt => {
+      trimBuilds += 1;
       const marker: CodexMessage = {
         role: "user",
         content: `[AsterBridge resume note: the oldest ${trimmedResumeMessages} retained history message(s) were omitted because they exceeded the Luna browser transport budget. The compaction summary and latest request below are preserved; earlier retained messages and their images are unavailable.]`,
@@ -590,12 +624,44 @@ export function compileChatGptWebPrompt(
       };
       return build([marker, ...entries.map(entry => entry.message)]);
     };
-    while (estimatedResumeInputTokens(compiled) > CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET) {
-      const dropAt = entries.findIndex(entry => !isProtected(entry.message, entry.index));
-      if (dropAt < 0) break;
-      entries = entries.filter((_entry, index) => index !== dropAt);
-      trimmedResumeMessages += 1;
+    // Drop in batches sized by precomputed per-message costs, then verify the
+    // exact compiled prompt. Dropping one message per rebuild/re-tokenize
+    // made turn startup grow quadratically with retained history.
+    let excessTokens = estimatedResumeInputTokens(compiled)
+      - CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET;
+    while (excessTokens > 0) {
+      const totalImages = entries.reduce(
+        (total, entry) => total + countChatGptContextImages([entry.message]), 0);
+      let droppedImages = 0;
+      let savedTokens = 0;
+      const target = excessTokens + 256;
+      const kept: typeof entries = [];
+      let droppedThisBatch = 0;
+      for (const entry of entries) {
+        if (savedTokens < target && !entry.protected) {
+          entry.cost ??= messageTrimCost(entry.message, parsed.modelId);
+          const includedBefore = Math.min(CHATGPT_MAX_INPUT_IMAGES, totalImages - droppedImages);
+          droppedImages += entry.cost.images;
+          const includedAfter = Math.min(CHATGPT_MAX_INPUT_IMAGES, totalImages - droppedImages);
+          savedTokens += entry.cost.tokens
+            + Math.max(0, includedBefore - includedAfter) * 4_096;
+          droppedThisBatch += 1;
+          continue;
+        }
+        kept.push(entry);
+      }
+      if (droppedThisBatch === 0) break;
+      entries = kept;
+      trimmedResumeMessages += droppedThisBatch;
       compiled = buildTrimmed();
+      excessTokens = estimatedResumeInputTokens(compiled)
+        - CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET;
+    }
+    if (trimmedResumeMessages > 0) {
+      console.info(
+        `[chatgpt-web] Luna resume trim dropped=${trimmedResumeMessages} builds=${trimBuilds}`
+        + ` durationMs=${Math.round(performance.now() - trimStartedAt)}`,
+      );
     }
     // If the protected payload alone still exceeds the ceiling, return the
     // trimmed prompt and let the browser-worker's measured-budget assertion
@@ -621,15 +687,51 @@ export function compileChatGptWebPrompt(
 
   // A cumulative checkpoint can be the only surviving account of earlier work. Preserve the
   // newest one and the final compaction instruction; trim other history in original order.
+  // Drop in batches sized by precomputed per-message costs and verify the exact compiled
+  // prompt after each batch; one rebuild/re-tokenize per dropped message made compaction
+  // startup quadratic in history size.
   let checkpointIndex = sourceMessages.findLastIndex(message =>
     message.role === "user" && isReadableCompactionSummaryText(plainMessageText(message))
   );
+  const compactionTrimStartedAt = performance.now();
+  let compactionTrimBuilds = 0;
   while (exceedsCompactionBudget() && sourceMessages.length > 1) {
-    const discardIndex = checkpointIndex === 0 ? 1 : 0;
-    if (discardIndex === sourceMessages.length - 1) break;
-    sourceMessages.splice(discardIndex, 1);
-    if (checkpointIndex > discardIndex) checkpointIndex -= 1;
+    const byteExcess = chatGptPromptJsonBytes(compiled.text)
+      - CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET;
+    const tokenExcess = isLunaCompaction
+      ? estimatedInputTokens() - CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET
+      : 0;
+    const totalImages = countChatGptContextImages(sourceMessages);
+    let droppedImages = 0;
+    let savedBytes = 0;
+    let savedTokens = 0;
+    const dropIndexes = new Set<number>();
+    for (let index = 0; index < sourceMessages.length - 1; index += 1) {
+      if (index === checkpointIndex) continue;
+      if (savedBytes >= Math.max(0, byteExcess) + (byteExcess > 0 ? 1_024 : 0)
+        && savedTokens >= Math.max(0, tokenExcess) + (tokenExcess > 0 ? 256 : 0)) break;
+      const cost = messageTrimCost(sourceMessages[index]!, parsed.modelId);
+      const includedBefore = Math.min(CHATGPT_MAX_INPUT_IMAGES, totalImages - droppedImages);
+      droppedImages += cost.images;
+      const includedAfter = Math.min(CHATGPT_MAX_INPUT_IMAGES, totalImages - droppedImages);
+      savedBytes += cost.jsonBytes;
+      savedTokens += cost.tokens + Math.max(0, includedBefore - includedAfter) * 4_096;
+      dropIndexes.add(index);
+    }
+    if (dropIndexes.size === 0) break;
+    sourceMessages = sourceMessages.filter((_, index) => !dropIndexes.has(index));
+    checkpointIndex = sourceMessages.findLastIndex(message =>
+      message.role === "user" && isReadableCompactionSummaryText(plainMessageText(message))
+    );
+    compactionTrimBuilds += 1;
     compiled = build(sourceMessages, initialMessageCount - sourceMessages.length);
+  }
+  if (compactionTrimBuilds > 0) {
+    console.info(
+      `[chatgpt-web] compaction trim dropped=${initialMessageCount - sourceMessages.length}`
+      + ` builds=${compactionTrimBuilds}`
+      + ` durationMs=${Math.round(performance.now() - compactionTrimStartedAt)}`,
+    );
   }
   const encodedBytes = chatGptPromptJsonBytes(compiled.text);
   if (exceedsCompactionBudget()) {

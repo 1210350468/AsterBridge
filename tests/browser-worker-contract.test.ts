@@ -1960,6 +1960,128 @@ test("Think model-picker menu trigger selects Think/Instant entries", async () =
   expect(missingCheckpoints).toEqual(["think-menu-failed"]);
 });
 
+test("Think picker outside the composer container is found via the model-picker scope", async () => {
+  // Current shell: Think button in [data-composer-trailing-controls] /
+  // [data-composer-model-picker], outside the composer's form/fieldset
+  // ancestor, accessible name not exactly "Think".
+  const state = { label: "Think", open: false, checked: { Instant: true, Think: false }, escapes: 0 };
+  const items = ["Instant", "Think"].map(label => ({
+    innerText: async () => label,
+    getAttribute: async (name: string) =>
+      name === "aria-checked" ? String(state.checked[label as "Instant" | "Think"]) : null,
+    click: async () => {
+      state.checked = { Instant: label === "Instant", Think: label === "Think" };
+      state.open = false;
+    },
+  }));
+  const trigger = {
+    innerText: async () => state.label,
+    getAttribute: async (name: string) =>
+      name === "data-state" ? (state.open ? "open" : "closed") : null,
+    evaluate: async () => true,
+    click: async () => { state.open = true; },
+    page: () => page,
+  };
+  const page = {
+    locator: (selector: string) => {
+      expect(selector).toBe("[data-composer-model-picker] button");
+      return {
+        filter: (options: { hasText?: RegExp; visible?: boolean }) => options.hasText
+          ? { filter: () => ({ count: async () => 1, first: () => trigger }) }
+          : { count: async () => 1, first: () => trigger },
+      };
+    },
+    getByRole: (role: string) => ({
+      filter: () => role === "menuitemradio" && state.open
+        ? { count: async () => items.length, nth: (i: number) => items[i], first: () => items[0] }
+        : { count: async () => 0, nth: () => items[0], first: () => items[0] },
+    }),
+    keyboard: { press: async () => { state.escapes += 1; state.open = false; } },
+  };
+  const container = {
+    page: () => page,
+    getByRole: () => ({ filter: () => ({ count: async () => 0, first: () => trigger }) }),
+  };
+  const checkpoints: string[] = [];
+  await setChatGptThinkMode(container as never, true,
+    async checkpoint => { checkpoints.push(checkpoint); });
+  expect(state.checked.Think).toBe(true);
+  expect(checkpoints).toEqual(["think-enabled"]);
+});
+
+test("effort selection uses structural menu and slider indices instead of localized labels", () => {
+  const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
+  const sessionSource = readFileSync(new URL("../src/chatgpt-session.ts", import.meta.url), "utf8");
+  expect(workerSource).toContain("mode.uiEffortIndex");
+  expect(workerSource).toContain("CHATGPT_EFFORT_MENU_SELECTOR");
+  expect(workerSource).toContain("CHATGPT_EFFORT_ITEM_SELECTOR");
+  expect(workerSource).toContain('timeout: 70_000');
+  expect(sessionSource).toContain('[role="menu"]:has([role="menuitemradio"], [data-model-reasoning-effort-slider])');
+  expect(sessionSource).toContain('[role="group"]:has([role="menuitemradio"], [data-model-reasoning-effort-slider])');
+  expect(sessionSource).toContain('[role="menuitemradio"]');
+  expect(sessionSource).toContain('[data-model-reasoning-effort-slider] [role="slider"]');
+  expect(sessionSource).not.toContain(":popover-open");
+  expect(sessionSource).not.toContain("data-radix-collection-item");
+  expect(workerSource).toContain('getAttribute("aria-checked")');
+  expect(workerSource).toContain('getAttribute("aria-expanded")');
+  expect(workerSource).toContain('getAttribute("aria-valuenow")');
+  expect(workerSource).toContain("sliderControl.press(key)");
+  expect(workerSource).not.toContain("currentLabel === targetLabel");
+  expect(workerSource).not.toContain("chatGptEffortLabelsMatch");
+  expect(workerSource).not.toMatch(/getByRole\("button", \{\s*name: "(?:Instant|Medium|High|Extra High|Pro)"/);
+});
+
+test("effort slider ARIA state fails closed on malformed and unsupported ranges", () => {
+  expect(parseChatGptEffortSliderState("0", "4", "3")).toEqual({ min: 0, max: 4, value: 3 });
+  for (const attributes of [
+    [null, "4", "3"],
+    ["", "4", "3"],
+    ["0", "4", null],
+    ["0", "4", "9"],
+    ["0", "5", "3"],
+    ["9007199254740992", "9007199254740993", "9007199254740992"],
+  ] as const) {
+    expect(parseChatGptEffortSliderState(attributes[0], attributes[1], attributes[2])).toBeUndefined();
+  }
+});
+
+test("Luna-only browser turns verify selector absence instead of opening an effort menu", async () => {
+  const checkpoints: string[] = [];
+  const hiddenDialog = {
+    filter() { return this; },
+    last() { return this; },
+    count: async () => 0,
+    isVisible: async () => false,
+  };
+  const visibleControls = { count: async () => 0 };
+  const composerForm = {
+    locator: () => ({ filter: () => visibleControls }),
+    getByRole: () => ({ filter: () => ({ count: async () => 0 }) }),
+  };
+  const composer = { locator: () => composerForm };
+  const selectModelAndEffort = (ChatGptBrowserWorker.prototype as unknown as {
+    selectModelAndEffort(
+      page: unknown,
+      modelId: string,
+      reasoning: string,
+      capabilities: { localToolsEnabled: boolean; solAvailable: boolean; proAvailable: boolean },
+      captureDiagnostic: (checkpoint: string) => Promise<void>,
+    ): Promise<{ displayLabel: string; uiEffortIndex: number | null }>;
+  }).selectModelAndEffort;
+
+  const mode = await selectModelAndEffort.call({
+    activeComposer: async () => composer,
+  }, {
+    locator: () => hiddenDialog,
+  }, "gpt-5.6-luna", "low", {
+    localToolsEnabled: true,
+    solAvailable: false,
+    proAvailable: false,
+  }, async checkpoint => { checkpoints.push(checkpoint); });
+
+  expect(mode).toMatchObject({ displayLabel: "Luna", uiEffortIndex: null });
+  expect(checkpoints).toEqual(["luna-default-confirmed"]);
+});
 
 test("effort selection handles the known ChatGPT rate-limit dialog before keyboard activation", () => {
   const workerSource = readFileSync(new URL("../src/adapters/chatgpt-web/browser-worker.ts", import.meta.url), "utf8");
