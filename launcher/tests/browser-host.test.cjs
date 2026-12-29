@@ -286,6 +286,54 @@ test("visible turn tabs keep a minimum desktop viewport in a narrow window", () 
   ]);
 });
 
+test("selected running turn view stays visible with desktop bounds while window is minimized", () => {
+  const events = [];
+  const tab = {
+    id: "tab-minimized-viewport",
+    traceId: "trace_minimized",
+    status: "running",
+    view: {
+      setBounds: bounds => events.push(["bounds", bounds]),
+      setVisible: visible => events.push(["visible", visible]),
+    },
+  };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    visible: true,
+    surfaceActive: true,
+    boundsReady: true,
+    bounds: { x: 0, y: 0, width: 1600, height: 1000 },
+    selectedTabId: tab.id,
+    turnTabs: new Map([[tab.id, tab]]),
+    authView: null,
+    window: {
+      getContentSize: () => [0, 0],
+      isMinimized: () => true,
+      isVisible: () => false,
+    },
+    view: { setVisible: visible => events.push(["home", visible]) },
+    logger: { info: (event, detail) => events.push([event, detail]) },
+  });
+
+  BrowserHost.prototype.syncViewVisibility.call(fixture);
+
+  // Bounds stay desktop-sized and the view stays visible: a hidden view in
+  // a minimized window reports a 0x0 page viewport despite its bounds.
+  assert.deepEqual(events, [
+    ["home", false],
+    ["bounds", { x: 0, y: 0, width: 1440, height: 900 }],
+    ["visible", true],
+    ["browser.turn_bounds", {
+      tabId: tab.id,
+      traceId: tab.traceId,
+      width: 1440,
+      height: 900,
+      viewVisible: true,
+      windowUsable: false,
+      boundsReady: true,
+    }],
+  ]);
+});
+
 test("manual browser operations wait for the first measured surface", async () => {
   let readinessReads = 0;
   const fixture = {

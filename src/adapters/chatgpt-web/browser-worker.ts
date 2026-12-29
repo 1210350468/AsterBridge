@@ -1124,6 +1124,23 @@ async function closeThinkMenu(page: Page, trigger?: Locator): Promise<void> {
  * the requested mode. Returns the menu inventory on failure so callers can
  * surface it in the error/diagnostic instead of a bare "not available".
  */
+/**
+ * Click a picker trigger, retrying once after a short settle when ChatGPT
+ * re-renders the composer and detaches the element mid-click (observed
+ * with a collapsed 0x0 viewport: "element was detached from the DOM,
+ * retrying" until the click timed out). The locator re-resolves on retry.
+ */
+export async function clickPickerTrigger(trigger: Locator): Promise<void> {
+  try {
+    await trigger.click({ timeout: 5_000 });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    if (!/detached|not attached|Timeout/i.test(message)) throw error;
+    await sleepMs(750);
+    await trigger.click({ timeout: 5_000 });
+  }
+}
+
 export async function setChatGptThinkModeViaMenuTrigger(
   trigger: Locator,
   enabled: boolean,
@@ -1136,7 +1153,7 @@ export async function setChatGptThinkModeViaMenuTrigger(
   // The picker menu intermittently opens without its entries (or does not
   // open on the first click); one bounded reopen retry before failing.
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    await trigger.click({ timeout: 5_000 });
+    await clickPickerTrigger(trigger);
     const deadline = Date.now() + 5_000;
     items = [];
     while (Date.now() < deadline) {

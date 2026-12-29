@@ -954,11 +954,33 @@ class BrowserHost {
       // collapsing with the window. A visible but narrow window gets the
       // same treatment: the view extends past the window edge (clipped)
       // rather than letting ChatGPT collapse composer controls.
-      tab.view.setBounds(tabVisible && this.bounds.width >= MIN_TURN_VIEWPORT.width
+      const bounds = tabVisible && this.bounds.width >= MIN_TURN_VIEWPORT.width
         && this.bounds.height >= MIN_TURN_VIEWPORT.height
         ? this.bounds
-        : this.hiddenTurnBounds());
-      tab.view.setVisible(tabVisible);
+        : this.hiddenTurnBounds();
+      tab.view.setBounds(bounds);
+      // Electron reports a 0x0 page viewport for a setVisible(false) view
+      // in a minimized/hidden window even with desktop bounds, which
+      // collapses ChatGPT's composer controls mid-turn. When the window
+      // itself is not shown, keeping the selected running turn view
+      // visible reveals nothing to the user and preserves the viewport.
+      const keepViewportAlive = !windowUsable
+        && selected?.id === tab.id && tab.status === "running";
+      const viewVisible = tabVisible || keepViewportAlive;
+      tab.view.setVisible(viewVisible);
+      const boundsKey = [bounds.width, bounds.height, viewVisible, windowUsable].join("x");
+      if (tab.lastBoundsKey !== boundsKey) {
+        tab.lastBoundsKey = boundsKey;
+        this.logger?.info("browser.turn_bounds", {
+          tabId: tab.id,
+          traceId: tab.traceId,
+          width: bounds.width,
+          height: bounds.height,
+          viewVisible,
+          windowUsable,
+          boundsReady: this.boundsReady,
+        });
+      }
     }
     this.authView?.setVisible(visible);
   }
