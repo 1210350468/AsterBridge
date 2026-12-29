@@ -952,6 +952,18 @@ class BrowserHost {
     this.authView?.setVisible(visible);
   }
 
+  // Daemon death orphans turn tabs: their helper will never load or finish,
+  // and a selected orphan renders as a blank preview hiding the home view.
+  clearTurnTabs(reason = "daemon-exit") {
+    if (!this.turnTabs.size) { this.activateHomeSurface(); return; }
+    for (const tab of [...this.turnTabs.values()]) this.removeTurnTab(tab, true);
+    this.selectedTabId = "home";
+    this.logger.info("browser.turn_tabs_cleared", { reason });
+    this.syncViewVisibility();
+    this.publishState?.(this.snapshot());
+    this.writeDescriptor();
+  }
+
   selectTab(tabId) {
     if (tabId !== "home" && !this.turnTabs.has(tabId)) throw new Error("Browser tab does not exist");
     if (this.authView) this.closeAuthView(this.authView, true);

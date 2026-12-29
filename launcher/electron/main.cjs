@@ -1168,6 +1168,9 @@ async function start() {
     browserDescriptorPath: BROWSER_DESCRIPTOR_PATH,
     launcherProfile: LAUNCHER_PROFILE.kind,
     publishOperation,
+    onChildExit: (name) => {
+      if (name === "daemon") browserHost?.clearTurnTabs("daemon-exit");
+    },
   });
   runtimeHost = new RuntimeHost({
     app,

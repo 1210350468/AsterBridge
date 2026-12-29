@@ -1620,3 +1620,17 @@ test("failed and aborted browser turns release their tab slots", async () => {
     assert.equal(closed, true);
   }
 });
+
+test("clearTurnTabs removes orphan tabs and reselects home", () => {
+  const removed = [];
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    turnTabs: new Map([["t1", { id: "t1" }], ["t2", { id: "t2" }]]),
+    selectedTabId: "t2",
+    logger: { info() {} },
+    removeTurnTab(tab) { removed.push(tab.id); this.turnTabs.delete(tab.id); },
+    syncViewVisibility() {}, snapshot: () => ({}), publishState() {}, writeDescriptor() {},
+  });
+  BrowserHost.prototype.clearTurnTabs.call(fixture, "daemon-exit");
+  assert.deepEqual(removed, ["t1", "t2"]);
+  assert.equal(fixture.selectedTabId, "home");
+});
