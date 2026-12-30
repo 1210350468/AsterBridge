@@ -23,7 +23,12 @@ const CHATGPT_ORIGIN = "https://chatgpt.com";
 const IDLE_BROWSER_URL = "about:blank#codex-web-gpt-browser-host";
 const MAX_BROWSER_VIEW_DIMENSION = 16_384;
 const MAX_BROWSER_TABS = 5;
-const HIDDEN_TURN_VIEWPORT = Object.freeze({ width: 800, height: 600 });
+const HIDDEN_TURN_VIEWPORT = Object.freeze({ width: 1440, height: 900 });
+const MIN_USABLE_BROWSER_BOUNDS = Object.freeze({ width: 640, height: 400 });
+// Below roughly this width ChatGPT's composer collapses controls (e.g. the
+// Think toggle moves into the model selector), so turn tabs never run in a
+// narrower viewport even when the launcher window itself is narrow.
+const MIN_TURN_VIEWPORT = Object.freeze({ width: 1280, height: 720 });
 // These are lease/initialization guards only. They do not limit a live ChatGPT turn: active turns
 // stay alive as long as the helper keeps heartbeating. They only reclaim a blank surface or a turn
 // whose helper disappeared without delivering the normal /v1/turn/end event.
@@ -240,16 +245,20 @@ class BrowserHost {
         nodeIntegration: false,
         sandbox: true,
         spellcheck: true,
-        backgroundThrottling: true,
+        backgroundThrottling: false,
       },
     });
     window.contentView.addChildView(this.view);
+    for (const event of ["minimize", "hide", "restore", "show"]) {
+      window.on?.(event, () => this.syncViewVisibility());
+    }
     this.view.setBounds(this.bounds);
     this.view.setVisible(false);
     this.view.webContents.setZoomFactor(this.state.zoomFactor);
     this.bindShellZoomShortcuts(this.window.webContents);
     this.bindShellZoomShortcuts(this.view.webContents);
     this.bindChatGptBackendRecovery();
+    this.bindDownloadCapture();
     this.bindWebContents();
     this.initializationReady = this.view.webContents.loadURL(IDLE_BROWSER_URL).then(async () => {
       await this.markOwnedSurface();
@@ -333,6 +342,7 @@ class BrowserHost {
       bootstrapReady: false,
       bootstrapDeadlineAt: Date.now() + TURN_TAB_BOOTSTRAP_TIMEOUT_MS,
       lastHeartbeatAt: Date.now(),
+      lastActivityAt: Date.now(),
     };
     this.turnTabs.set(id, tab);
     this.window.contentView.addChildView(view);
@@ -420,6 +430,7 @@ class BrowserHost {
       if (!mainFrame) return;
       tab.url = url;
       tab.loading = true;
+      tab.lastActivityAt = Date.now();
       this.publishState?.(this.snapshot());
     });
     contents.on("did-start-loading", () => {
@@ -428,13 +439,21 @@ class BrowserHost {
     });
     contents.on("did-stop-loading", () => {
       tab.loading = false;
+      tab.lastActivityAt = Date.now();
       tab.url = contents.getURL();
       this.publishState?.(this.snapshot());
     });
     contents.on("did-finish-load", () => {
       tab.url = contents.getURL();
       tab.loading = false;
-      if (tab.url.startsWith(CHATGPT_ORIGIN)) tab.bootstrapReady = true;
+      tab.lastActivityAt = Date.now();
+      if (tab.url.startsWith(CHATGPT_ORIGIN) && tab.bootstrapReady !== true) {
+        tab.bootstrapReady = true;
+        // The heartbeat clock starts when the surface becomes ready, not at
+        // tab creation: prompt preparation before first load must not eat
+        // the helper's heartbeat window and get a healthy turn reaped.
+        tab.lastHeartbeatAt = Date.now();
+      }
       void contents.insertCSS(CHATGPT_VIEWPORT_CSS).catch(() => {});
       const encoded = JSON.stringify(tab.surfaceId);
       void contents.executeJavaScript(`(() => {
@@ -640,6 +659,46 @@ class BrowserHost {
     await this.waitForAuthenticated(60_000);
   }
 
+  // Files ChatGPT generates in a Temporary Chat must not die with the
+  // surface or block on a save dialog. Save partition downloads under the
+  // AsterBridge home; the worker's own capture reports the per-trace path,
+  // this is the safety net when a download starts without it.
+  bindDownloadCapture() {
+    const session = this.view.webContents.session;
+    if (this.downloadCaptureBound) return;
+    this.downloadCaptureBound = true;
+    session.on("will-download", (_event, item) => {
+      try {
+        const home = process.env.CODEX_CHATGPT_WEB_HOME?.trim()
+          || path.join(require("node:os").homedir(), ".codex-chatgpt-web");
+        const directory = path.join(home, "downloads", "incoming");
+        fs.mkdirSync(directory, { recursive: true });
+        const rawName = path.basename(item.getFilename() || "chatgpt-download");
+        const safeName = rawName.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "_").slice(0, 180)
+          || "chatgpt-download";
+        let target = path.join(directory, safeName);
+        for (let suffix = 1; fs.existsSync(target); suffix += 1) {
+          const dot = safeName.lastIndexOf(".");
+          target = path.join(directory, dot > 0
+            ? `${safeName.slice(0, dot)}-${suffix}${safeName.slice(dot)}`
+            : `${safeName}-${suffix}`);
+        }
+        item.setSavePath(target);
+        item.once("done", (_doneEvent, state) => {
+          this.logger.info("browser.download_captured", {
+            state,
+            filename: safeName,
+            bytes: item.getReceivedBytes?.() ?? null,
+          });
+        });
+      } catch (error) {
+        this.logger.warn("browser.download_capture_failed", {
+          message: error instanceof Error ? error.message : String(error),
+        });
+      }
+    });
+  }
+
   bindChatGptBackendRecovery() {
     this.view.webContents.session.webRequest.onCompleted(
       CHATGPT_BACKEND_REQUEST_FILTER,
@@ -790,7 +849,8 @@ class BrowserHost {
       const bootstrapExpired = tab.bootstrapReady !== true
         && now >= (tab.bootstrapDeadlineAt ?? Number.POSITIVE_INFINITY);
       const heartbeatExpired = tab.bootstrapReady === true
-        && now - (tab.lastHeartbeatAt ?? 0) >= TURN_HEARTBEAT_TIMEOUT_MS;
+        && now - (tab.lastHeartbeatAt ?? 0) >= TURN_HEARTBEAT_TIMEOUT_MS
+        && now - (tab.lastActivityAt ?? 0) >= TURN_HEARTBEAT_TIMEOUT_MS;
       if (!bootstrapExpired && !heartbeatExpired) continue;
       if (tab.expiryCancellation) {
         cancellations.push(tab.expiryCancellation);
@@ -836,10 +896,19 @@ class BrowserHost {
 
   setBounds(bounds, rendererZoomFactor = 1) {
     const [width, height] = this.window.getContentSize();
-    this.bounds = constrainBrowserBounds(
+    const nextBounds = constrainBrowserBounds(
       normalizeBounds(scaleBrowserBounds(bounds, rendererZoomFactor)),
       { width, height },
     );
+    // A minimized or hidden window reports degenerate bounds; keep the last
+    // usable surface size so background turns keep a real viewport.
+    if (this.boundsReady
+      && (nextBounds.width < MIN_USABLE_BROWSER_BOUNDS.width
+        || nextBounds.height < MIN_USABLE_BROWSER_BOUNDS.height)) {
+      this.syncViewVisibility();
+      return;
+    }
+    this.bounds = nextBounds;
     this.boundsReady = true;
     this.view.setBounds(this.bounds);
     this.authView?.setBounds(this.bounds);
@@ -873,15 +942,59 @@ class BrowserHost {
   }
 
   syncViewVisibility() {
-    const visible = browserViewVisible(this.visible, this.surfaceActive, this.boundsReady);
+    const windowUsable = !(this.window.isMinimized?.() || this.window.isVisible?.() === false);
+    const visible = windowUsable
+      && browserViewVisible(this.visible, this.surfaceActive, this.boundsReady);
     const selected = this.selectedTurnTab();
     this.view.setVisible(visible && !this.authView && !selected);
     for (const tab of this.turnTabs.values()) {
       const tabVisible = visible && !this.authView && selected?.id === tab.id;
-      tab.view.setBounds(tabVisible ? this.bounds : this.hiddenTurnBounds());
-      tab.view.setVisible(tabVisible);
+      // A turn that is not on screen (window minimized, hidden to tray, or
+      // another tab selected) keeps a desktop-sized viewport instead of
+      // collapsing with the window. A visible but narrow window gets the
+      // same treatment: the view extends past the window edge (clipped)
+      // rather than letting ChatGPT collapse composer controls.
+      const bounds = tabVisible && this.bounds.width >= MIN_TURN_VIEWPORT.width
+        && this.bounds.height >= MIN_TURN_VIEWPORT.height
+        ? this.bounds
+        : this.hiddenTurnBounds();
+      tab.view.setBounds(bounds);
+      // Electron reports a 0x0 page viewport for a setVisible(false) view
+      // in a minimized/hidden window even with desktop bounds, which
+      // collapses ChatGPT's composer controls mid-turn. When the window
+      // itself is not shown, keeping the selected running turn view
+      // visible reveals nothing to the user and preserves the viewport.
+      const keepViewportAlive = !windowUsable
+        && selected?.id === tab.id && tab.status === "running";
+      const viewVisible = tabVisible || keepViewportAlive;
+      tab.view.setVisible(viewVisible);
+      const boundsKey = [bounds.width, bounds.height, viewVisible, windowUsable].join("x");
+      if (tab.lastBoundsKey !== boundsKey) {
+        tab.lastBoundsKey = boundsKey;
+        this.logger?.info("browser.turn_bounds", {
+          tabId: tab.id,
+          traceId: tab.traceId,
+          width: bounds.width,
+          height: bounds.height,
+          viewVisible,
+          windowUsable,
+          boundsReady: this.boundsReady,
+        });
+      }
     }
     this.authView?.setVisible(visible);
+  }
+
+  // Daemon death orphans turn tabs: their helper will never load or finish,
+  // and a selected orphan renders as a blank preview hiding the home view.
+  clearTurnTabs(reason = "daemon-exit") {
+    if (!this.turnTabs.size) { this.activateHomeSurface(); return; }
+    for (const tab of [...this.turnTabs.values()]) this.removeTurnTab(tab, true);
+    this.selectedTabId = "home";
+    this.logger.info("browser.turn_tabs_cleared", { reason });
+    this.syncViewVisibility();
+    this.publishState?.(this.snapshot());
+    this.writeDescriptor();
   }
 
   selectTab(tabId) {
@@ -1215,6 +1328,7 @@ class BrowserHost {
         existing.bootstrapDeadlineAt = Date.now() + TURN_TAB_BOOTSTRAP_TIMEOUT_MS;
       }
       existing.lastHeartbeatAt = Date.now();
+      existing.lastActivityAt = Date.now();
       if (!existing.view.webContents.isDestroyed()) {
         existing.view.webContents.setBackgroundThrottling(false);
       }
@@ -1405,8 +1519,13 @@ class BrowserHost {
         return {
           url: actualUrl.href,
           composer: Boolean(composer),
+          // A completed Temporary Chat turn leaves the surface on its conversation URL
+          // (/c/<id>?temporary-chat=true); that is still the authenticated temporary
+          // surface, not a sign-out.
           temporary: actualUrl.origin === expectedUrl.origin
-            && actualUrl.pathname === expectedUrl.pathname
+            && (actualUrl.pathname === expectedUrl.pathname
+              || (actualUrl.pathname.startsWith("/c/")
+                && !actualUrl.pathname.slice(3).includes("/")))
             && actualUrl.searchParams.get("temporary-chat") === "true",
           readyState: document.readyState,
         };

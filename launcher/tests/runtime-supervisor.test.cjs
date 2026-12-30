@@ -1913,3 +1913,24 @@ server.listen(config.port, config.host);
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("proxy health timeout reports last health payload mismatch", async () => {
+  const logs = [];
+  const supervisor = new RuntimeSupervisor({
+    app: { getVersion: () => "0.2.0", isPackaged: false },
+    logger: { info() {}, warn() {}, error: (e, d) => logs.push([e, d]) },
+    sourceRoot: os.tmpdir(), coreHome: os.tmpdir(),
+    browserDescriptorPath: path.join(os.tmpdir(), "launcher.json"),
+  });
+  supervisor.daemon = { pid: 4242 };
+  supervisor.proxyHealthPayload = async () => ({
+    service: "codex-chatgpt-web", status: "ok", mode: "full",
+    version: "3.0.42", pid: 9999, accepting_turns: true,
+  });
+  await assert.rejects(
+    supervisor.waitForProxy({ host: "127.0.0.1", port: 17841, mode: "full", releaseVersion: "3.0.42" }, 300),
+    /last health:.*9999/,
+  );
+  assert.equal(logs[0][0], "runtime.daemon_health_timeout");
+  assert.equal(logs[0][1].lastHealth.expectedPid, 4242);
+});

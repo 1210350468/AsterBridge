@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { chromium, type Browser, type BrowserContext, type Locator, type Page } from "playwright-core";
 import {
@@ -18,6 +18,16 @@ import { estimateTokens } from "../../lib/token-estimate";
 import { CHATGPT_STOPPED_THINKING_LABELS } from "./ui-labels";
 import { parseDataUrl } from "../image";
 import { ChatGptMarkdownBuffer, type ChatGptMarkdownSegment } from "./markdown";
+import { linkifyChatGptMarkdown } from "./linkify";
+import {
+  appendChatGptCapturedFiles,
+  CHATGPT_FILE_CAPTURE_MAX_BYTES,
+  sanitizeChatGptCaptureFilename,
+  selectChatGptDownloadCandidates,
+  type ChatGptCapturedFile,
+  type ChatGptDownloadCandidate,
+  type ChatGptDownloadCandidateDescriptor,
+} from "./file-capture";
 import {
   CHATGPT_WEB_LUNA_MODEL_ID,
   CHATGPT_WEB_MODEL_ID,
@@ -51,9 +61,14 @@ import {
   CHATGPT_HEADER_MODEL_CONTROL_SELECTOR,
   CHATGPT_EFFORT_MENU_SELECTOR,
   CHATGPT_EFFORT_SLIDER_SELECTOR,
+  CHATGPT_GENERATION_RUNNING_SELECTOR,
   CHATGPT_STOP_BUTTON_SELECTOR,
   CHATGPT_TEMPORARY_CHAT_URL,
   CHATGPT_USER_TURN_SELECTOR,
+  chatGptComposerContainer,
+  chatGptComposerSendButton,
+  chatGptWaitForAttachments,
+  resolveChatGptFileInput,
   detectChatGptAccountCapabilities,
   parseChatGptEffortSliderState,
   preferChatGptEffortSlider,
@@ -842,7 +857,7 @@ export function assertChatGptWebInputWithinLimits(
     && estimatedInputTokens > CHATGPT_LUNA_BROWSER_INPUT_TOKEN_BUDGET
   ) {
     throw new ChatGptWebAdapterError(
-      `This Luna turn requires ${estimatedInputTokens.toLocaleString("en-US")} estimated input tokens, which exceeds the measured ${CHATGPT_LUNA_BROWSER_INPUT_TOKEN_BUDGET.toLocaleString("en-US")}-token ChatGPT Free browser transport budget. Completed Luna history is already replaced by its rolling checkpoint; the remaining payload is the current Codex turn and cannot be reduced by /compact.`,
+      `This Luna turn requires ${estimatedInputTokens.toLocaleString("en-US")} estimated input tokens, which exceeds the measured ${CHATGPT_LUNA_BROWSER_INPUT_TOKEN_BUDGET.toLocaleString("en-US")}-token ChatGPT Free browser transport budget. Oldest retained history was already trimmed where possible; the remaining protected payload (harness, compaction summary, and latest request) alone exceeds the budget and cannot be reduced by /compact.`,
       { status: 400, errorType: "invalid_request_error", code: "context_length_exceeded", retryable: false },
     );
   }
@@ -978,49 +993,915 @@ export function resolveChatGptWebMultipartStagingMode(
   );
 }
 
+/**
+ * Think selection across ChatGPT shell variants:
+ * - old shell: inline Think toggle with aria-pressed;
+ * - narrow viewport: Think entry inside the "Select ChatGPT model" menu;
+ * - current shell: composer model-picker button labelled with the mode
+ *   (e.g. text "Think", data-state="closed", no aria-pressed) that opens
+ *   a menu of modes (Think / Instant / ...). The button label appears to
+ *   show the current mode, but that is not proven, so enabling always
+ *   opens the menu and selects/confirms the Think entry rather than
+ *   trusting the label alone.
+ */
+export interface ChatGptThinkMenuItemInventory {
+  role: string;
+  text: string;
+  ariaPressed: string | null;
+  ariaChecked: string | null;
+  ariaSelected: string | null;
+  dataState: string | null;
+}
+
+interface ThinkMenuItem extends ChatGptThinkMenuItemInventory {
+  locator: Locator;
+}
+
+const sleepMs = (ms: number): Promise<void> =>
+  new Promise(resolveSleep => setTimeout(resolveSleep, ms));
+
+/**
+ * Race a Playwright call against a hard bound. Several locator calls
+ * (innerText/getAttribute/evaluate/count) auto-wait with the default
+ * timeout when their element detaches/re-renders; stacked sequentially
+ * they burned the whole 120s effort_selection stage in silence after
+ * the candidates log (traces abc584af11fc/36c651bea155, 2026-12-29),
+ * defeating the 20s menu bound. Every step in the Think path is now
+ * individually bounded and the sequence checks an overall deadline.
+ */
+export async function boundedThinkCall<T>(
+  call: () => Promise<T>, timeoutMs: number, fallback: T,
+): Promise<T> {
+  if (timeoutMs <= 0) return fallback;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(call),
+      new Promise<T>(resolveRace => {
+        timer = setTimeout(() => resolveRace(fallback), timeoutMs);
+      }),
+    ]);
+  } catch {
+    return fallback;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function locatorText(locator: Locator): Promise<string> {
+  const candidate = locator as Locator & {
+    innerText?: () => Promise<string>;
+    textContent?: () => Promise<string | null>;
+  };
+  try {
+    const text = candidate.innerText
+      ? await boundedThinkCall(
+        () => candidate.innerText!({ timeout: 1_000 } as never), 1_500, "")
+      : candidate.textContent
+        ? await boundedThinkCall(
+          () => candidate.textContent!({ timeout: 1_000 } as never), 1_500, null)
+        : null;
+    if (text?.trim()) return text.replace(/\s+/g, " ").trim();
+  } catch { /* fall through to aria-label */ }
+  return (await boundedThinkCall(
+    () => locator.getAttribute("aria-label", { timeout: 1_000 }), 1_500, null))?.trim() ?? "";
+}
+
+function thinkMenuItemState(item: ChatGptThinkMenuItemInventory): string | null {
+  return item.ariaPressed ?? item.ariaChecked ?? item.ariaSelected
+    ?? (item.dataState === "checked" || item.dataState === "on" ? "true"
+      : item.dataState === "unchecked" || item.dataState === "off" ? "false" : null);
+}
+
+async function collectThinkMenuItems(
+  page: Page, deadlineMs = Date.now() + 10_000,
+): Promise<ThinkMenuItem[]> {
+  const items: ThinkMenuItem[] = [];
+  const seen = new Set<string>();
+  for (const role of ["menuitemcheckbox", "menuitemradio", "menuitem", "option", "button"] as const) {
+    let locator: Locator;
+    try {
+      locator = page.getByRole(role).filter({ visible: true });
+    } catch { continue; }
+    if (Date.now() >= deadlineMs) break;
+    const count = await boundedThinkCall(
+      () => locator.count(), Math.min(1_500, deadlineMs - Date.now()), 0);
+    for (let index = 0; index < Math.min(count, 40); index += 1) {
+      const itemLocator = typeof locator.nth === "function" ? locator.nth(index) : locator.first();
+      const text = (await locatorText(itemLocator)).slice(0, 120);
+      // Plain buttons outside a menu are composer controls, not menu
+      // entries; only keep buttons whose text names a mode.
+      if (role === "button" && !/\b(think|instant|luna|default|fast)\b/i.test(text)) continue;
+      const key = `${role}:${text}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      items.push({
+        locator: itemLocator,
+        role,
+        text,
+        ariaPressed: await boundedThinkCall(
+          () => itemLocator.getAttribute("aria-pressed", { timeout: 500 }), 800, null),
+        ariaChecked: await boundedThinkCall(
+          () => itemLocator.getAttribute("aria-checked", { timeout: 500 }), 800, null),
+        ariaSelected: await boundedThinkCall(
+          () => itemLocator.getAttribute("aria-selected", { timeout: 500 }), 800, null),
+        dataState: await boundedThinkCall(
+          () => itemLocator.getAttribute("data-state", { timeout: 500 }), 800, null),
+      });
+    }
+  }
+  return items;
+}
+
+export function selectThinkMenuItem(
+  items: readonly ChatGptThinkMenuItemInventory[],
+  enabled: boolean,
+): number {
+  const normalized = items.map(item => item.text.replace(/\s+/g, " ").trim().toLowerCase());
+  if (enabled) {
+    let index = normalized.findIndex(text => text === "think");
+    if (index >= 0) return index;
+    index = normalized.findIndex(text =>
+      /\bthink\b/.test(text) && !/\b(instant|luna|default|fast)\b/.test(text));
+    if (index >= 0) return index;
+    // Legacy narrow-menu fallback exposed a single stateful entry with no
+    // readable text; treat it as the Think entry.
+    const stateful = items
+      .map((item, itemIndex) => ({ item, itemIndex }))
+      .filter(({ item }) => !item.text && thinkMenuItemState(item) !== null);
+    return stateful.length === 1 ? stateful[0]!.itemIndex : -1;
+  }
+  for (const label of ["instant", "default", "luna", "fast"]) {
+    const index = normalized.findIndex(text => text === label);
+    if (index >= 0) return index;
+  }
+  return normalized.findIndex(text =>
+    /\b(instant|default|luna|fast)\b/.test(text) && !/\bthink\b/.test(text));
+}
+
+function thinkInventorySummary(items: readonly ChatGptThinkMenuItemInventory[]): string {
+  if (items.length === 0) return "menu inventory: []";
+  const summary = items.slice(0, 20).map(item =>
+    `${item.role}:${JSON.stringify(item.text)}`
+    + `[pressed=${item.ariaPressed} checked=${item.ariaChecked} `
+    + `selected=${item.ariaSelected} data-state=${item.dataState}]`).join(", ");
+  return `menu inventory: ${summary}`.slice(0, 1_500);
+}
+
+async function closeThinkMenu(page: Page, trigger?: Locator): Promise<void> {
+  const state = trigger
+    ? await boundedThinkCall(
+      () => trigger.getAttribute("data-state", { timeout: 500 }), 800, null)
+    : null;
+  const expanded = trigger
+    ? await boundedThinkCall(
+      () => trigger.getAttribute("aria-expanded", { timeout: 500 }), 800, null)
+    : null;
+  if (state === "closed" || expanded === "false") return;
+  await boundedThinkCall(() => page.keyboard.press("Escape"), 1_500, undefined);
+}
+
+/**
+ * Open a model-picker/menu trigger and drive the Think/Instant entry to
+ * the requested mode. Returns the menu inventory on failure so callers can
+ * surface it in the error/diagnostic instead of a bare "not available".
+ */
+/**
+ * Click a picker trigger, retrying once after a short settle when ChatGPT
+ * re-renders the composer and detaches the element mid-click (observed
+ * with a collapsed 0x0 viewport: "element was detached from the DOM,
+ * retrying" until the click timed out). The locator re-resolves on retry.
+ */
+export interface ChatGptModelPickerState {
+  pending: boolean;
+  inert: boolean;
+  disabled: boolean;
+  selectedEffort: string | null;
+  ariaLabel: string | null;
+  text: string;
+  dataState: string | null;
+  navigationTarget: string | null;
+  inModelPicker: boolean;
+  ariaHaspopup: string | null;
+  rect: { x: number; y: number; width: number; height: number } | null;
+}
+
+export async function readModelPickerState(
+  trigger: Locator,
+): Promise<ChatGptModelPickerState> {
+  let evaluated: Partial<ChatGptModelPickerState> | undefined;
+  if (typeof trigger.evaluate === "function") {
+    const result = await boundedThinkCall(() => trigger.evaluate((element: Element) => {
+      const el = element as HTMLElement & { inert?: boolean };
+      const pendingRoot = el.closest('[data-model-picker-pending="true"]');
+      let interactivity: string | undefined;
+      try {
+        interactivity = (getComputedStyle(el) as CSSStyleDeclaration
+          & { interactivity?: string }).interactivity;
+      } catch { /* computed style unavailable */ }
+      return {
+        pending: Boolean(pendingRoot),
+        inert: Boolean(el.inert || el.closest("[inert]")
+          || interactivity === "inert"),
+        disabled: Boolean((el as HTMLButtonElement).disabled
+          || el.getAttribute("aria-disabled") === "true"),
+        selectedEffort: el.getAttribute("data-selected-reasoning-effort"),
+        ariaLabel: el.getAttribute("aria-label"),
+        text: (el.textContent ?? "").replace(/\s+/g, " ").trim(),
+        dataState: el.getAttribute("data-state"),
+        navigationTarget: el.getAttribute("data-composer-navigation-target"),
+        inModelPicker: Boolean(el.closest("[data-composer-model-picker]")),
+        ariaHaspopup: el.getAttribute("aria-haspopup"),
+        rect: (() => {
+          const r = el.getBoundingClientRect();
+          return { x: r.x, y: r.y, width: r.width, height: r.height };
+        })(),
+      };
+    }), 2_000, undefined);
+    if (result && typeof result === "object") evaluated = result;
+  }
+  return {
+    pending: evaluated?.pending ?? false,
+    inert: evaluated?.inert ?? false,
+    disabled: evaluated?.disabled ?? false,
+    selectedEffort: evaluated?.selectedEffort
+      ?? await boundedThinkCall(
+        () => trigger.getAttribute("data-selected-reasoning-effort", { timeout: 500 }), 800, null),
+    ariaLabel: evaluated?.ariaLabel
+      ?? await boundedThinkCall(
+        () => trigger.getAttribute("aria-label", { timeout: 500 }), 800, null),
+    text: evaluated?.text ?? await locatorText(trigger).catch(() => ""),
+    dataState: evaluated?.dataState
+      ?? await boundedThinkCall(
+        () => trigger.getAttribute("data-state", { timeout: 500 }), 800, null),
+    navigationTarget: evaluated?.navigationTarget
+      ?? await boundedThinkCall(
+        () => trigger.getAttribute("data-composer-navigation-target", { timeout: 500 }), 800, null),
+    inModelPicker: evaluated?.inModelPicker ?? false,
+    ariaHaspopup: evaluated?.ariaHaspopup
+      ?? await boundedThinkCall(
+        () => trigger.getAttribute("aria-haspopup", { timeout: 500 }), 800, null),
+    rect: evaluated?.rect ?? null,
+  };
+}
+
+/**
+ * The current shell marks the picker subtree
+ * `in-data-[model-picker-pending=true]:[interactivity:inert]` while the
+ * model list loads: the button is visible with a real rect, but inert, so
+ * Playwright clicks time out waiting for it to receive events and the
+ * button may re-render (detach) when pending clears. Wait for pending /
+ * inert to clear (bounded) before clicking, logging state transitions.
+ */
+export async function waitForModelPickerReady(
+  trigger: Locator,
+  timeoutMs = 8_000,
+): Promise<ChatGptModelPickerState> {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  let state = await readModelPickerState(trigger);
+  let lastKey = "";
+  for (;;) {
+    const key = `${state.pending}|${state.inert}|${state.disabled}|`
+      + `${state.selectedEffort}|${state.text}|${state.dataState}`;
+    if (key !== lastKey) {
+      lastKey = key;
+      console.info(
+        `[chatgpt-web] model picker state pending=${state.pending} `
+        + `inert=${state.inert} disabled=${state.disabled} `
+        + `selectedEffort=${state.selectedEffort} `
+        + `label=${JSON.stringify(state.text)} dataState=${state.dataState}`);
+    }
+    if (!state.pending && !state.inert && !state.disabled) return state;
+    if (Date.now() >= deadline) {
+      console.warn(
+        "[chatgpt-web] model picker still pending/inert after "
+        + `${timeoutMs}ms; attempting click anyway`);
+      return state;
+    }
+    await sleepMs(250);
+    state = await readModelPickerState(trigger);
+  }
+}
+
+async function pickerMenuIsOpen(trigger: Locator): Promise<boolean> {
+  const state = await readModelPickerState(trigger).catch(() => undefined);
+  if (state?.dataState === "open") return true;
+  const expanded = await boundedThinkCall(
+    () => trigger.getAttribute("aria-expanded", { timeout: 500 }), 800, null);
+  return expanded === "true";
+}
+
+/**
+ * Robust bounded activation: plain click, then focus+Enter, focus+Space,
+ * then a DOM click dispatch, verifying data-state=open /
+ * aria-expanded=true after each attempt and logging attempt + result.
+ * Each attempt is individually bounded (click <=5s, others <=2s) and
+ * the whole sequence respects budgetMs; a hanging actionability wait
+ * can no longer silence the turn for 120s. Returns whether the menu
+ * reports open; callers still poll inventory briefly either way, since
+ * some shells open the menu without flipping trigger attributes.
+ */
+export async function clickPickerTrigger(
+  trigger: Locator,
+  budgetMs = 20_000,
+): Promise<boolean> {
+  const deadline = Date.now() + Math.max(0, budgetMs);
+  const remaining = () => Math.max(0, deadline - Date.now());
+  await waitForModelPickerReady(trigger, Math.min(8_000, remaining()));
+  let clickErrored = false;
+  const attempts: { name: string; when?: () => boolean;
+    run: () => Promise<unknown> }[] = [
+    { name: "click", run: () => trigger.click(
+      { timeout: Math.max(250, Math.min(5_000, remaining())) }) },
+    // Detach/timeout on first click: locator re-resolves, retry once.
+    // Only when the click actually errored — a successful click that
+    // opened the menu must not be repeated (it would toggle closed).
+    { name: "click-retry", when: () => clickErrored,
+      run: () => trigger.click(
+        { timeout: Math.max(250, Math.min(5_000, remaining())) }) },
+    { name: "focus+Enter", run: async () => {
+        await boundedThinkCall(
+          () => trigger.focus({ timeout: 1_000 }), 1_500, undefined);
+        const page = typeof trigger.page === "function" ? trigger.page() : undefined;
+        if (page) {
+          await boundedThinkCall(
+            () => page.keyboard.press("Enter"), 1_500, undefined);
+        } else {
+          await boundedThinkCall(
+            () => trigger.press("Enter", { timeout: 1_000 }), 1_500, undefined);
+        }
+      } },
+    { name: "focus+Space", run: async () => {
+        await boundedThinkCall(
+          () => trigger.focus({ timeout: 1_000 }), 1_500, undefined);
+        const page = typeof trigger.page === "function" ? trigger.page() : undefined;
+        if (page) {
+          await boundedThinkCall(
+            () => page.keyboard.press("Space"), 1_500, undefined);
+        } else {
+          await boundedThinkCall(
+            () => trigger.press("Space", { timeout: 1_000 }), 1_500, undefined);
+        }
+      } },
+    { name: "evaluate-click", run: () => boundedThinkCall(
+      () => trigger.evaluate((element: Element) => {
+        (element as HTMLElement).click();
+      }), 2_000, undefined) },
+  ];
+  for (const attempt of attempts) {
+    if (remaining() <= 0) break;
+    if (attempt.when && !attempt.when()) continue;
+    let error = "";
+    await boundedThinkCall(async () => {
+      try {
+        await attempt.run();
+      } catch (caught) {
+        error = caught instanceof Error ? caught.message : String(caught);
+        if (attempt.name.startsWith("click")) clickErrored = true;
+      }
+    }, Math.min(attempt.name.startsWith("click")
+        ? Math.max(1_000, Math.min(6_000, remaining() * 0.4)) : 3_500,
+        remaining()),
+    undefined);
+    if (!error && attempt.name.startsWith("click") && remaining() <= 0) {
+      clickErrored = true;
+      error = "click exceeded activation budget";
+    }
+    // Give the shell a brief settle to flip state / render entries.
+    const settleDeadline = Math.min(Date.now() + 700, deadline);
+    let open = await pickerMenuIsOpen(trigger);
+    while (!open && Date.now() < settleDeadline) {
+      // Some shells render entries without flipping trigger attributes;
+      // visible entries mean the menu is open — further activation
+      // attempts would toggle it closed.
+      const page = typeof trigger.page === "function" ? trigger.page() : undefined;
+      if (page && typeof page.getByRole === "function") {
+        const items = await collectThinkMenuItems(page, settleDeadline)
+          .catch(() => []);
+        if (items.length > 0) { open = true; break; }
+      }
+      await sleepMs(Math.min(150, settleDeadline - Date.now()));
+      open = await pickerMenuIsOpen(trigger);
+    }
+    const state = await readModelPickerState(trigger).catch(() => undefined);
+    console.info(
+      `[chatgpt-web] model picker activation attempt=${attempt.name} `
+      + `open=${open} dataState=${state?.dataState ?? null} `
+      + `selectedEffort=${state?.selectedEffort ?? null}`
+      + (error ? ` error=${JSON.stringify(error.slice(0, 200))}` : ""));
+    if (open) return true;
+    if (attempt.name === "click" && remaining() > 0) {
+      await waitForModelPickerReady(trigger, Math.min(3_000, remaining()));
+    }
+  }
+  return pickerMenuIsOpen(trigger);
+}
+
+export async function setChatGptThinkModeViaMenuTrigger(
+  trigger: Locator,
+  enabled: boolean,
+  captureDiagnostic?: (checkpoint: string) => Promise<void>,
+  knownPage?: Page,
+  timeoutMs = 25_000,
+): Promise<{ ok: boolean; inventory: ChatGptThinkMenuItemInventory[]; detail: string }> {
+  const page = knownPage ?? trigger.page();
+  // Hard bound for the whole menu-open/select/verify sequence: a wrong
+  // or dead trigger must fail with inventory in ~20s, not burn the
+  // 120s effort_selection stage timeout (observed 2026-12-29).
+  const overallDeadline = Date.now() + timeoutMs;
+  const remaining = () => Math.max(0, overallDeadline - Date.now());
+  let items: ThinkMenuItem[] = [];
+  let index = -1;
+  // The picker menu intermittently opens without its entries (or does not
+  // open on the first click); one bounded reopen retry before failing.
+  for (let attempt = 0; attempt < 2 && remaining() > 0; attempt += 1) {
+    await clickPickerTrigger(trigger, Math.min(12_000, remaining()));
+    const deadline = Math.min(Date.now() + 10_000, overallDeadline);
+    items = [];
+    while (Date.now() < deadline) {
+      items = await collectThinkMenuItems(page, deadline);
+      if (items.length > 0) break;
+      await sleepMs(Math.min(100, Math.max(0, deadline - Date.now())));
+    }
+    index = selectThinkMenuItem(items, enabled);
+    if (index >= 0 || attempt === 1) break;
+    await closeThinkMenu(page, trigger);
+    await sleepMs(Math.min(750, remaining()));
+  }
+  const inventory = items.map(({ locator: _locator, ...rest }) => rest);
+  if (index < 0) {
+    await boundedThinkCall(
+      () => captureDiagnostic?.("think-menu-failed") ?? Promise.resolve(),
+      3_000, undefined);
+    await closeThinkMenu(page, trigger);
+    const triggerState = await readModelPickerState(trigger).catch(() => undefined);
+    return {
+      ok: false,
+      inventory,
+      detail: `no ${enabled ? "Think" : "Instant/default"} entry within ${timeoutMs}ms; `
+        + (triggerState
+          ? `trigger ${modelPickerCandidateSummary(triggerState, modelPickerCandidateScore(triggerState))}; `
+          : "")
+        + thinkInventorySummary(inventory),
+    };
+  }
+  const item = items[index]!;
+  const target = enabled ? "true" : "false";
+  // For the Instant/default entry, a checked state means Think is off.
+  const itemTarget = enabled ? target : "true";
+  if (thinkMenuItemState(item) !== itemTarget || !item.text) {
+    if (!(thinkMenuItemState(item) === itemTarget)) {
+      await boundedThinkCall(() => item.locator.click(
+        { timeout: Math.max(250, Math.min(5_000, remaining())) }),
+        Math.min(6_000, remaining()), undefined);
+    }
+  }
+  // Verify: trigger label shows the selected mode, or the entry reports
+  // the target state, or the menu closed after selection.
+  const verifyDeadline = Math.min(Date.now() + 3_000, overallDeadline);
+  let verified = false;
+  while (Date.now() < verifyDeadline && !verified) {
+    const pickerState = await readModelPickerState(trigger).catch(() => undefined);
+    if (pickerState
+      && pickerEffortMatches(pickerState.selectedEffort, enabled) === true
+      && !pickerState.pending) verified = true;
+    const triggerText = await locatorText(trigger).catch(() => "");
+    if (enabled && /^think$/i.test(triggerText)
+      && thinkMenuItemState(item) === "true") verified = true;
+    else if (!enabled && triggerText && !/^think$/i.test(triggerText)
+      && /\b(instant|luna|default|fast)\b/i.test(triggerText)) verified = true;
+    else {
+      const refreshed = await collectThinkMenuItems(page, verifyDeadline)
+        .catch(() => []);
+      const refreshedIndex = selectThinkMenuItem(refreshed, enabled);
+      const refreshedItem = refreshedIndex >= 0 ? refreshed[refreshedIndex] : undefined;
+      if (refreshedItem && thinkMenuItemState(refreshedItem) === itemTarget) verified = true;
+      else if (refreshed.length === 0 && triggerText
+        && (enabled ? /^think$/i.test(triggerText) : !/^think$/i.test(triggerText))) {
+        verified = true;
+      } else if (refreshed.length === 0 && !triggerText && item.text) {
+        // Menu closed after clicking a labelled entry: selection accepted.
+        verified = true;
+      }
+    }
+    if (!verified) await sleepMs(100);
+  }
+  if (!verified) {
+    await boundedThinkCall(
+      () => captureDiagnostic?.("think-menu-failed") ?? Promise.resolve(),
+      3_000, undefined);
+    await closeThinkMenu(page, trigger);
+    return {
+      ok: false,
+      inventory,
+      detail: `selection not verified within ${timeoutMs}ms; trigger=${JSON.stringify(await locatorText(trigger).catch(() => ""))}; `
+        + thinkInventorySummary(inventory),
+    };
+  }
+  await closeThinkMenu(page, trigger);
+  return { ok: true, inventory, detail: thinkInventorySummary(inventory) };
+}
+
+/**
+ * Find a composer picker button by exact label. The current shell renders
+ * the model picker in trailing controls outside the composer's nearest
+ * form/fieldset ancestor, and its accessible name is not always the visible
+ * label, so search the composer container, then exact-text buttons inside
+ * [data-composer-model-picker], then the whole page. Uniqueness is enforced
+ * per scope.
+ */
+export async function findComposerPickerButton(
+  composerForm: Locator,
+  label: string,
+): Promise<Locator | undefined> {
+  const scopes: Locator[] = [
+    composerForm.getByRole("button", { name: label, exact: true }),
+  ];
+  const page = typeof composerForm.page === "function"
+    ? composerForm.page() as Page
+    : undefined;
+  if (page && typeof page.locator === "function") {
+    scopes.push(page.locator("[data-composer-model-picker] button")
+      .filter({ hasText: new RegExp(`^\\s*${label}\\s*$`) }));
+  }
+  if (page && typeof page.getByRole === "function") {
+    scopes.push(page.getByRole("button", { name: label, exact: true }));
+  }
+  for (const scope of scopes) {
+    const visible = scope.filter({ visible: true });
+    const count = await visible.count().catch(() => 0);
+    if (count > 1) throw new Error(`ChatGPT exposed ${count} visible ${label} controls`);
+    if (count === 1) return visible.first();
+  }
+  return undefined;
+}
+
+/**
+ * Strict picker-trigger validation/ranking. Observed 2026-12-29 trace
+ * aa5820f7da8d: the button labelled "6" IS the real picker trigger — it
+ * alone carries aria-label "Select ChatGPT model",
+ * data-composer-navigation-target="reasoning",
+ * data-selected-reasoning-effort and aria-haspopup="menu" inside
+ * [data-composer-model-picker]. The exact-text "Think" button beside it
+ * is a mode label/chip with none of those attributes; clicking it opens
+ * no menu. Scoring is therefore additive over the stable attributes,
+ * with exact mode text only a small bonus/tie-breaker, never enough to
+ * outrank the attribute combo. A candidate is validated by the
+ * aria-label, the reasoning navigation target, or exact mode text
+ * (Think/Instant/Luna/Default/Fast) inside the picker. Unvalidated or
+ * tied candidates are never clicked.
+ */
+export function modelPickerCandidateScore(
+  state: ChatGptModelPickerState,
+): number {
+  const modeText = /^(think|instant|luna|default|fast)$/i.test(state.text.trim());
+  const selectLabel = /^select chatgpt model$/i.test((state.ariaLabel ?? "").trim());
+  const reasoningTarget = state.navigationTarget === "reasoning";
+  if (!selectLabel && !reasoningTarget && !(modeText && state.inModelPicker)) {
+    return 0;
+  }
+  let score = 0;
+  if (selectLabel) score += 30;
+  if (reasoningTarget) score += 30;
+  if (state.selectedEffort !== null) score += 20;
+  if (state.ariaHaspopup === "menu" || state.ariaHaspopup === "true") score += 15;
+  if (state.inModelPicker) score += 15;
+  if (modeText) score += 10;
+  return score;
+}
+
+function modelPickerCandidateSummary(
+  state: ChatGptModelPickerState, score: number,
+): string {
+  const rect = state.rect
+    ? `${Math.round(state.rect.x)},${Math.round(state.rect.y)} `
+      + `${Math.round(state.rect.width)}x${Math.round(state.rect.height)}`
+    : "no-rect";
+  return `score=${score} text=${JSON.stringify(state.text)} `
+    + `ariaLabel=${JSON.stringify(state.ariaLabel)} `
+    + `navTarget=${state.navigationTarget} inPicker=${state.inModelPicker} `
+    + `selectedEffort=${state.selectedEffort} dataState=${state.dataState} `
+    + `haspopup=${state.ariaHaspopup} rect=${rect}`;
+}
+
+export async function findModelPickerTrigger(
+  composerForm: Locator,
+): Promise<Locator | undefined> {
+  const selectors = [
+    'button[data-composer-navigation-target="reasoning"]',
+    'button[aria-label="Select ChatGPT model"]',
+    "[data-composer-model-picker] button",
+  ];
+  const roots: Locator[] = [];
+  const page = typeof composerForm.page === "function"
+    ? composerForm.page() as Page
+    : undefined;
+  if (page && typeof page.locator === "function") roots.push(page as unknown as Locator);
+  if (typeof composerForm.locator === "function") roots.push(composerForm);
+  const candidates: { locator: Locator; state: ChatGptModelPickerState; score: number }[] = [];
+  const seen = new Set<string>();
+  for (const root of roots) {
+    for (const selector of selectors) {
+      const scope = root.locator(selector);
+      if (!scope || typeof scope.count !== "function") continue;
+      const count = await boundedThinkCall(() => scope.count(), 1_500, 0);
+      for (let index = 0; index < Math.min(count, 20); index += 1) {
+        const locator = typeof scope.nth === "function" ? scope.nth(index) : scope.first();
+        const state = await readModelPickerState(locator).catch(() => undefined);
+        if (!state) continue;
+        const key = [state.text, state.ariaLabel, state.navigationTarget,
+          state.inModelPicker, state.rect
+            ? `${Math.round(state.rect.x)},${Math.round(state.rect.y)},`
+              + `${Math.round(state.rect.width)}x${Math.round(state.rect.height)}`
+            : ""].join("|");
+        if (seen.has(key)) continue;
+        seen.add(key);
+        candidates.push({ locator, state, score: modelPickerCandidateScore(state) });
+      }
+    }
+  }
+  const valid = candidates.filter(c => c.score > 0)
+    .sort((a, b) => b.score - a.score);
+  if (candidates.length > 1 || (candidates.length === 1 && valid.length === 0)) {
+    console.info("[chatgpt-web] model picker candidates: "
+      + candidates.map(c => modelPickerCandidateSummary(c.state, c.score)).join("; "));
+  }
+  if (valid.length === 0) return undefined;
+  if (valid.length > 1 && valid[0]!.score === valid[1]!.score) {
+    throw new Error("ChatGPT exposed ambiguous model picker triggers: "
+      + valid.map(c => modelPickerCandidateSummary(c.state, c.score)).join("; "));
+  }
+  return valid[0]!.locator;
+}
+
+/** data-selected-reasoning-effort values meaning Think is on/off. */
+export function pickerEffortMatches(
+  selectedEffort: string | null,
+  enabled: boolean,
+): boolean | undefined {
+  if (!selectedEffort) return undefined;
+  const value = selectedEffort.trim().toLowerCase();
+  if (["none", "instant", "off", "default", "fast", "luna"].includes(value)) {
+    return !enabled;
+  }
+  if (["think", "medium", "high", "extra-high", "extra_high", "pro"].includes(value)) {
+    return enabled;
+  }
+  return undefined;
+}
+
+/**
+ * Fallback for narrow viewports where ChatGPT collapses the Think toggle
+ * into the "Select ChatGPT model" menu.
+ */
+export async function setChatGptThinkModeViaModelMenu(
+  composerForm: Locator,
+  enabled: boolean,
+  captureDiagnostic?: (checkpoint: string) => Promise<void>,
+): Promise<{ ok: boolean; detail: string }> {
+  try {
+    let selector = composerForm
+      .getByRole("button", { name: /select chatgpt model/i })
+      .filter({ visible: true });
+    if (await selector.count().catch(() => 0) !== 1) {
+      const page = typeof composerForm.page === "function" ? composerForm.page() : undefined;
+      if (page && typeof page.getByRole === "function") {
+        selector = page
+          .getByRole("button", { name: /select chatgpt model/i })
+          .filter({ visible: true });
+      }
+    }
+    if (await selector.count().catch(() => 0) !== 1) {
+      return { ok: false, detail: "no Select ChatGPT model button" };
+    }
+    const result = await setChatGptThinkModeViaMenuTrigger(
+      selector.first(), enabled, captureDiagnostic,
+      typeof composerForm.page === "function" ? composerForm.page() : undefined);
+    return { ok: result.ok, detail: result.detail };
+  } catch (error) {
+    return { ok: false, detail: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/**
+ * Effort selection clicks the picker/menu, which moves focus out of the
+ * composer textbox; prompt attachment then types into a deactivated
+ * editor (user-observed 2026-12-29). After effort selection — success
+ * or already-on — click/focus the composer again and verify it owns
+ * document.activeElement before prompt attachment. Best-effort: a
+ * refocus failure is logged, not fatal, since attachPrompt re-resolves
+ * and focuses the composer itself.
+ */
+export async function refocusChatGptComposer(
+  composerForm: Locator,
+): Promise<boolean> {
+  const page = typeof composerForm.page === "function"
+    ? composerForm.page() as Page
+    : undefined;
+  const roots: Locator[] = [];
+  if (typeof composerForm.locator === "function") roots.push(composerForm);
+  if (page && typeof page.locator === "function") {
+    roots.push(page as unknown as Locator);
+  }
+  let composer: Locator | undefined;
+  for (const root of roots) {
+    const scope = root.locator(CHATGPT_COMPOSER_SELECTOR);
+    if (!scope || typeof scope.count !== "function") continue;
+    const visible = typeof scope.filter === "function"
+      ? scope.filter({ visible: true })
+      : scope;
+    if (await visible.count().catch(() => 0) !== 1) continue;
+    const candidate = visible.first();
+    // Validate it really is the textbox, not another composer control a
+    // broad selector happened to match.
+    let isTextbox = false;
+    if (typeof candidate.evaluate === "function") {
+      isTextbox = await candidate.evaluate((element: Element) => {
+        const el = element as HTMLElement;
+        return el.id === "prompt-textarea"
+          || el.getAttribute("data-testid") === "prompt-textarea"
+          || el.getAttribute("role") === "textbox"
+          || el.isContentEditable;
+      }).catch(() => false) === true;
+    } else {
+      isTextbox = await candidate.getAttribute?.("role")?.catch(() => null) === "textbox"
+        || await candidate.getAttribute?.("contenteditable")?.catch(() => null) === "true";
+    }
+    if (isTextbox) { composer = candidate; break; }
+  }
+  if (!composer) {
+    console.warn(
+      "[chatgpt-web] composer refocus after effort selection focused=false "
+      + "(no unique composer textbox found)");
+    return false;
+  }
+  await composer.click({ timeout: 2_000 }).catch(() => {});
+  await composer.focus({ timeout: 2_000 }).catch(() => {});
+  let focused = false;
+  if (typeof composer.evaluate === "function") {
+    focused = await composer.evaluate((element: Element) =>
+      element === document.activeElement
+      || element.contains(document.activeElement)).catch(() => false) === true;
+  }
+  console.info(
+    `[chatgpt-web] composer refocus after effort selection focused=${focused}`);
+  return focused;
+}
+
+async function setChatGptThinkModeStrict(
+  composerForm: Locator,
+  enabled: boolean,
+  captureDiagnostic?: (checkpoint: string) => Promise<void>,
+): Promise<void> {
+  // Stable-attribute picker first: exact-text lookup intermittently
+  // misses while the picker is pending/inert, and the trigger label is
+  // not proof of state (label "Think" with
+  // data-selected-reasoning-effort="none" means Think is off).
+  const picker = await findModelPickerTrigger(composerForm);
+  if (picker) {
+    const state = await waitForModelPickerReady(picker, 3_000);
+    if (pickerEffortMatches(state.selectedEffort, enabled) === true) {
+      await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+      await refocusChatGptComposer(composerForm);
+      return;
+    }
+    const result = await setChatGptThinkModeViaMenuTrigger(
+      picker, enabled, captureDiagnostic,
+      typeof composerForm.page === "function" ? composerForm.page() : undefined,
+      8_000);
+    if (!result.ok) {
+      throw new Error(
+        `ChatGPT Think mode selection failed via model picker: ${result.detail}`);
+    }
+    await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+    await refocusChatGptComposer(composerForm);
+    return;
+  }
+  const control = await findComposerPickerButton(composerForm, "Think");
+  if (control) {
+    const pressed = await control.getAttribute("aria-pressed");
+    if (pressed === "true" || pressed === "false") {
+      const target = enabled ? "true" : "false";
+      let current: string | null = pressed;
+      if (current !== target) {
+        await control.click();
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          current = await control.getAttribute("aria-pressed");
+          if (current === target) break;
+          if (current !== "true" && current !== "false") {
+            throw new Error("ChatGPT Think control lost its semantic pressed state");
+          }
+          await sleepMs(100);
+        }
+        if (current !== target) {
+          throw new Error(`ChatGPT did not ${enabled ? "enable" : "disable"} Think mode`);
+        }
+      }
+      await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+      await refocusChatGptComposer(composerForm);
+      return;
+    }
+    // Current shell: model-picker menu trigger (data-state / aria-haspopup
+    // / inside [data-composer-model-picker]), no aria-pressed.
+    const dataState = await control.getAttribute?.("data-state")?.catch(() => null) ?? null;
+    const hasPopup = await control.getAttribute?.("aria-haspopup")?.catch(() => null) ?? null;
+    const inPicker = typeof control.evaluate === "function"
+      ? await control.evaluate(
+        (element: Element) => Boolean(element.closest("[data-composer-model-picker]")),
+      ).catch(() => false)
+      : false;
+    if (dataState !== null || hasPopup !== null || inPicker) {
+      const result = await setChatGptThinkModeViaMenuTrigger(
+        control, enabled, captureDiagnostic);
+      if (!result.ok) {
+        throw new Error(
+          `ChatGPT Think mode selection failed via model picker: ${result.detail}`);
+      }
+      await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+      await refocusChatGptComposer(composerForm);
+      return;
+    }
+    throw new Error(
+      "ChatGPT Think control has no semantic pressed state and is not a "
+      + `model-picker menu trigger (data-state=${dataState} aria-haspopup=${hasPopup})`);
+  }
+  // No Think-labelled button. For Luna (Think off), an Instant/Luna picker
+  // label means Think is already off; a Think label is handled above.
+  if (!enabled) {
+    for (const label of ["Instant", "Luna", "Default"]) {
+      if (await findComposerPickerButton(composerForm, label).catch(() => undefined)) {
+        await captureDiagnostic?.("luna-default-confirmed");
+        await refocusChatGptComposer(composerForm);
+        return;
+      }
+    }
+  }
+  // Narrow viewports collapse Think into the model selector menu.
+  const menuResult = await setChatGptThinkModeViaModelMenu(
+    composerForm, enabled, captureDiagnostic);
+  if (menuResult.ok) {
+    await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
+    await refocusChatGptComposer(composerForm);
+    return;
+  }
+  if (enabled) {
+    throw new Error(
+      "ChatGPT Think control is not available on this Luna-only account "
+      + `(no inline Think button; model selector menu: ${menuResult.detail})`);
+  }
+  await captureDiagnostic?.("luna-default-confirmed");
+  await refocusChatGptComposer(composerForm);
+}
+
+/**
+ * AUDIT 2026-12-29: effort selection must never block prompt delivery.
+ * Live evidence: aria-pressed toggle and (twice) menu selection worked
+ * in <1s; every failure mode since (pending/inert, decoy candidates,
+ * menu never opens, unbounded auto-waits) burned 13-120s and the prompt
+ * was never pasted. One deterministic attempt, hard 12s budget, then
+ * proceed with whatever mode ChatGPT is in and log it. A wrong-mode
+ * answer is recoverable; a turn that never sends is not.
+ */
+export const THINK_SELECTION_BUDGET_MS = 12_000;
 export async function setChatGptThinkMode(
   composerForm: Locator,
   enabled: boolean,
   captureDiagnostic?: (checkpoint: string) => Promise<void>,
 ): Promise<void> {
-  const controls = composerForm
-    .getByRole("button", { name: "Think", exact: true })
-    .filter({ visible: true });
-  const count = await controls.count();
-  if (count === 0) {
-    if (enabled) throw new Error("ChatGPT Think control is not available on this Luna-only account");
-    await captureDiagnostic?.("luna-default-confirmed");
-    return;
-  }
-  if (count !== 1) throw new Error(`ChatGPT exposed ${count} visible Think controls`);
-  const control = controls.first();
-  let pressed = await control.getAttribute("aria-pressed");
-  if (pressed !== "true" && pressed !== "false") {
-    throw new Error("ChatGPT Think control has no semantic pressed state");
-  }
-  const target = enabled ? "true" : "false";
-  if (pressed !== target) {
-    await control.click();
-    const deadline = Date.now() + 5_000;
-    while (Date.now() < deadline) {
-      pressed = await control.getAttribute("aria-pressed");
-      if (pressed === target) break;
-      if (pressed !== "true" && pressed !== "false") {
-        throw new Error("ChatGPT Think control lost its semantic pressed state");
-      }
-      await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
+  const started = Date.now();
+  try {
+    await boundedThinkCall(
+      () => setChatGptThinkModeStrict(composerForm, enabled, captureDiagnostic),
+      THINK_SELECTION_BUDGET_MS,
+      undefined,
+    );
+    const elapsed = Date.now() - started;
+    if (elapsed >= THINK_SELECTION_BUDGET_MS - 50) {
+      console.warn(
+        `[chatgpt-web] Think selection unverified after ${elapsed}ms `
+        + `(enabled=${enabled}); proceeding with prompt anyway`);
+      await boundedThinkCall(
+        () => refocusChatGptComposer(composerForm), 3_000, false);
     }
-    if (pressed !== target) {
-      throw new Error(`ChatGPT did not ${enabled ? "enable" : "disable"} Think mode`);
-    }
+  } catch (error) {
+    console.warn(
+      `[chatgpt-web] Think selection failed after ${Date.now() - started}ms `
+      + `(enabled=${enabled}): `
+      + `${error instanceof Error ? error.message.slice(0, 300) : String(error)}`
+      + "; proceeding with prompt anyway");
+    await boundedThinkCall(
+      () => captureDiagnostic?.("think-selection-failed-soft") ?? Promise.resolve(),
+      3_000, undefined);
+    await boundedThinkCall(
+      () => refocusChatGptComposer(composerForm), 3_000, false);
   }
-  await captureDiagnostic?.(enabled ? "think-enabled" : "think-disabled");
 }
 
 export const browserStageTimeouts = {
   browserPage: 60_000,
   temporaryChatPreparation: 150_000,
-  effortSelection: 120_000,
+  effortSelection: 20_000,
   promptAttachment: 60_000,
   fileAttachment: 120_000,
   send: 20_000,
@@ -1206,6 +2087,8 @@ export interface BrowserTurn {
   compaction?: boolean;
   /** Require and remove the private Luna checkpoint tail from the visible Markdown stream. */
   captureLunaCheckpoint?: boolean;
+  /** Workspace root used to linkify local paths in the assistant Markdown. */
+  linkifyRoot?: string;
   onLunaCheckpoint?: (captured: CapturedChatGptLunaCheckpoint) => void;
 }
 
@@ -1462,10 +2345,39 @@ const absentResponseDomSnapshot = (): ChatGptResponseDomSnapshot => ({
   traceBlocks: [],
 });
 
+/**
+ * Generic ChatGPT status labels that carry no information beyond Codex's own
+ * "Thinking" reasoning header. Emitting one as a reasoning summary renders
+ * "Thinking Thinking" in Codex. Covers ellipsis variants and the doubled
+ * label produced when nested status elements concatenate.
+ */
+export function isGenericThinkingStatus(text: string): boolean {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  return /^thinking(?:[.…]+)?(?: thinking(?:[.…]+)?)*$/i.test(normalized);
+}
+
+/**
+ * Collapse a status line that is the same phrase twice ("Executing command
+ * Executing command"), produced when a status root's title and detail
+ * elements carry identical text and concatenate. Only exact halves collapse.
+ */
+export function collapseRepeatedStatusPhrase(text: string): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  const words = normalized.split(" ");
+  if (words.length >= 2 && words.length % 2 === 0) {
+    const half = words.length / 2;
+    if (words.slice(0, half).join(" ") === words.slice(half).join(" ")) {
+      return words.slice(0, half).join(" ");
+    }
+  }
+  return normalized;
+}
+
 /** Convert the public ChatGPT turn DOM into append-only Codex reasoning summaries. */
 export class ChatGptVisibleTraceTracker {
   private readonly emittedTrace = new Map<string, string>();
   private readonly traceCandidates = new Map<string, { text: string; changedAt: number }>();
+  private lastEmitted: { kind: ChatGptVisibleTraceEvent["kind"]; text: string } | undefined;
 
   constructor(private readonly traceStabilityMs = 250) {}
 
@@ -1486,8 +2398,11 @@ export class ChatGptVisibleTraceTracker {
         .join("\n")
         .replace(/\n{3,}/g, "\n\n")
         .trim();
-      const text = block.kind === "status" ? stripped.replace(/\s+/g, " ") : stripped;
+      const text = block.kind === "status" ? collapseRepeatedStatusPhrase(stripped) : stripped;
       if (!text) continue;
+      // Codex already renders a generic "Thinking" header for reasoning items;
+      // a summary carrying only that label doubles it ("Thinking Thinking").
+      if (isGenericThinkingStatus(text)) continue;
       let candidate = this.traceCandidates.get(slot);
       if (!candidate || candidate.text !== text) {
         candidate = { text, changedAt: now };
@@ -1506,9 +2421,18 @@ export class ChatGptVisibleTraceTracker {
       const kind = block.kind === "commentary" ? "commentary" : "reasoning";
 
       if (previous && text.startsWith(previous)) {
-        output.push({ kind, text: text.slice(previous.length), continuation: true });
+        const delta = text.slice(previous.length);
+        output.push({ kind, text: delta, continuation: true });
+        this.lastEmitted = { kind, text: delta };
       } else {
+        // The same status can surface in two DOM slots (title + detail, or a
+        // status root and its commentary twin), which previously emitted the
+        // identical line twice ("Executing command Executing command").
+        // Suppress an exact repeat of the immediately preceding emission;
+        // a later repeat after different content still emits.
+        if (this.lastEmitted?.text === text) continue;
         output.push({ kind, text });
+        this.lastEmitted = { kind, text };
       }
     }
     return output;
@@ -1518,7 +2442,7 @@ export class ChatGptVisibleTraceTracker {
 export function isChatGptTraceControl(block: ChatGptVisibleTraceBlock): boolean {
   if (block.kind !== "status") return false;
   const text = block.text.replace(/\s+/g, " ").trim();
-  return block.uiControl === true || text === "Answer now" || text === "Thinking";
+  return block.uiControl === true || text === "Answer now" || isGenericThinkingStatus(text);
 }
 
 export function stripChatGptTraceControlSuffix(block: ChatGptVisibleTraceBlock): ChatGptVisibleTraceBlock {
@@ -1627,6 +2551,8 @@ class ChatGptBrowserDiagnostics {
                 role: element.getAttribute("role"),
                 testId: element.getAttribute("data-testid"),
                 ariaExpanded: element.getAttribute("aria-expanded"),
+                ariaPressed: element.getAttribute("aria-pressed"),
+                ariaSelected: element.getAttribute("aria-selected"),
                 ariaChecked: element.getAttribute("aria-checked"),
                 dataState: element.getAttribute("data-state"),
                 dataHighlighted: element.getAttribute("data-highlighted"),
@@ -1656,6 +2582,10 @@ class ChatGptBrowserDiagnostics {
             },
             effortControls: rows(effortControlSelector, 10),
             effortItems: rows(effortItemSelector, 20),
+            thinkMenuItems: rows(
+              '[role="menuitem"], [role="menuitemradio"], [role="menuitemcheckbox"], [role="option"]',
+              40,
+            ),
             effortSliders: [...document.querySelectorAll(effortSliderSelector)]
               .filter(rendered)
               .slice(-10)
@@ -1666,6 +2596,37 @@ class ChatGptBrowserDiagnostics {
               })),
             menus: rows('[role="menu"], [role="listbox"], [data-testid="composer-intelligence-picker-content"]', 20),
             connectorRows: rows('.__menu-item[tabindex="0"]', 40),
+            fileInputs: [...document.querySelectorAll('input[type="file"]')]
+              .slice(0, 20)
+              .map(element => {
+                const input = element as HTMLInputElement;
+                const style = getComputedStyle(input);
+                const ancestors: Array<Record<string, unknown>> = [];
+                let node: Element | null = input.parentElement;
+                while (node && ancestors.length < 4) {
+                  ancestors.push({
+                    tag: node.tagName.toLowerCase(),
+                    dataAttributes: [...node.attributes]
+                      .filter(attribute => attribute.name.startsWith("data-"))
+                      .map(attribute => attribute.name).slice(0, 20),
+                  });
+                  node = node.parentElement;
+                }
+                return {
+                  accept: input.getAttribute("accept"),
+                  multiple: input.multiple,
+                  id: input.id || null,
+                  name: input.getAttribute("name"),
+                  testId: input.getAttribute("data-testid"),
+                  dataAttributes: [...input.attributes]
+                    .filter(attribute => attribute.name.startsWith("data-"))
+                    .map(attribute => attribute.name).slice(0, 20),
+                  hidden: input.hidden,
+                  display: style.display,
+                  visibility: style.visibility,
+                  ancestors,
+                };
+              }),
             overlays: rows('[role="dialog"], [role="alert"], [role="status"]', 30),
             turns: {
               user: document.querySelectorAll(userTurnSelector).length,
@@ -2454,7 +3415,7 @@ export class ChatGptBrowserWorker {
   ): Promise<ChatGptWebModelMode> {
     const mode = resolveChatGptWebModelMode(modelId, reasoning, capabilities);
     const composer = await this.activeComposer(page);
-    const composerForm = composer.locator("xpath=ancestor::form[1]");
+    const composerForm = chatGptComposerContainer(composer);
     const composerEffortControls = composerForm
       .locator(CHATGPT_COMPOSER_EFFORT_CONTROL_SELECTOR)
       .filter({ visible: true });
@@ -2471,9 +3432,8 @@ export class ChatGptBrowserWorker {
       await settleChatGptUi();
       await throwIfChatGptRateLimitDialog(page);
       if (await resolveVisibleEffortControl()) {
-        throw new Error(
-          "ChatGPT Luna was selected from a Luna-only capability probe, but the account now exposes a model selector; rerun setup",
-        );
+        // Fail-soft: selector appearing must not block the prompt.
+        console.warn("[chatgpt-web] model selector exposed on Luna route; proceeding");
       }
       await setChatGptThinkMode(composerForm, mode.thinkEnabled, captureDiagnostic);
       return mode;
@@ -2578,6 +3538,7 @@ export class ChatGptBrowserWorker {
       }
       await captureDiagnostic?.("effort-selected");
       await page.keyboard.press("Escape");
+      await refocusChatGptComposer(composerForm);
       return mode;
     }
     const selected = await effortChoice.getAttribute("aria-checked");
@@ -2587,6 +3548,7 @@ export class ChatGptBrowserWorker {
     if (selected === "true") {
       await captureDiagnostic?.("effort-selected");
       await page.keyboard.press("Escape");
+      await refocusChatGptComposer(composerForm);
       return mode;
     }
     await throwIfChatGptRateLimitDialog(page);
@@ -2611,6 +3573,7 @@ export class ChatGptBrowserWorker {
       if (confirmed === "true") {
         await captureDiagnostic?.("effort-selected");
         await page.keyboard.press("Escape");
+        await refocusChatGptComposer(composerForm);
         return mode;
       }
       if (confirmed !== "false") {
@@ -2721,7 +3684,7 @@ export class ChatGptBrowserWorker {
     const [userTurnCount, assistantTurnCount, visibleStopButtonCount] = await Promise.all([
       userTurns.count(),
       responseTurns.count(),
-      page.locator(CHATGPT_STOP_BUTTON_SELECTOR).filter({ visible: true }).count(),
+      page.locator(CHATGPT_GENERATION_RUNNING_SELECTOR).filter({ visible: true }).count(),
     ]);
     return chatGptSubmissionEvidence({
       initialUserTurnCount,
@@ -2750,7 +3713,7 @@ export class ChatGptBrowserWorker {
     recoverObservation?: ChatGptObservationRecovery,
   ): Promise<ChatGptSubmissionEvidence> {
     const composer = await this.activeComposer(page);
-    const sendButton = composer.locator("xpath=ancestor::form[1]").getByTestId("send-button");
+    const sendButton = chatGptComposerSendButton(chatGptComposerContainer(composer));
     await sendButton.waitFor({ state: "visible", timeout: browserStageTimeouts.send });
     if (!await sendButton.isEnabled()) {
       throw new Error("ChatGPT send button is disabled after the complete prompt was attached");
@@ -2815,7 +3778,7 @@ export class ChatGptBrowserWorker {
       }
       if (snapshot.stoppedThinkingVisible) throw chatGptStoppedThinkingError();
       if (snapshot.responsePresent) recoveryAttempts = 0;
-      const running = await activePage.locator(CHATGPT_STOP_BUTTON_SELECTOR).last().isVisible().catch(() => false);
+      const running = await activePage.locator(CHATGPT_GENERATION_RUNNING_SELECTOR).last().isVisible().catch(() => false);
       const domError = domHealthTracker.update({
         responsePresent: snapshot.responsePresent,
         running,
@@ -2861,17 +3824,22 @@ export class ChatGptBrowserWorker {
 
   private async attachedPromptText(page: Page): Promise<string> {
     const composer = await this.activeComposer(page);
-    return composer.evaluate(element => {
+    return composer.evaluate((element, appName) => {
       const clone = element.cloneNode(true) as HTMLElement;
       clone.querySelectorAll(
         '[data-id^="plugin:"][data-keyword], [data-inline-selection-pill-cursor-target]',
       )
         .forEach(part => part.remove());
+      clone.querySelectorAll("[data-prompt-link-label], [data-prompt-link-href]")
+        .forEach(part => {
+          if (part.getAttribute("data-prompt-link-label") === appName
+            || (part.textContent ?? "").trim() === appName) part.remove();
+        });
       return [...clone.childNodes]
         .map(child => child.textContent ?? "")
         .join("\n")
         .trimStart();
-    }, undefined, { timeout: 20_000 });
+    }, this.config.appName, { timeout: 20_000 });
   }
 
   private async assertPromptAttached(
@@ -2897,14 +3865,18 @@ export class ChatGptBrowserWorker {
 
   private selectedConnectorControl(composer: Locator): Locator {
     return composer
-      .locator('[data-id^="plugin:"][data-keyword]')
+      .locator(
+        '[data-id^="plugin:"][data-keyword], '
+        + '[data-prompt-link-label], [data-prompt-link-href]',
+      )
       .filter({ hasText: this.config.appName, visible: true });
   }
 
   private async connectorIsSelected(composer: Locator): Promise<boolean> {
     const selected = this.selectedConnectorControl(composer);
     const keywords = await selected.evaluateAll(elements => (
-      elements.map(element => element.getAttribute("data-keyword"))
+      elements.map(element => element.getAttribute("data-keyword")
+        ?? (element.textContent ?? "").trim())
     ));
     const exactMatches = keywords.filter(keyword => keyword === this.config.appName).length;
     if (exactMatches > 1) {
@@ -2918,10 +3890,11 @@ export class ChatGptBrowserWorker {
     // plugin search, and other navigation surfaces. Connector discovery must stay scoped to the
     // currently visible composer popover or unrelated rows can be mistaken for app-catalog evidence.
     return page
-      .locator(".popover")
-      .filter({ visible: true })
-      .last()
-      .locator('.__menu-item[tabindex="0"]');
+      .locator(
+        '.popover .__menu-item[tabindex="0"], '
+        + '[data-mention-section-items] button[data-list-navigation-item]',
+      )
+      .filter({ visible: true });
   }
 
   private async connectorMentionRowTitles(menuRows: Locator): Promise<string[]> {
@@ -3079,17 +4052,22 @@ export class ChatGptBrowserWorker {
     // ChatGPT's keyboard highlight first; otherwise move the menu highlight until it does. Keep
     // focus on the composer, activate through the menu's real keyboard owner, then prove the exact
     // selected connector pill below.
-    const rowHighlighted = async () => await appResult.getAttribute("data-highlighted") !== null;
+    const rowHighlighted = async () => await appResult.getAttribute("data-highlighted") !== null
+      || await appResult.getAttribute("aria-selected") === "true";
     if (!await rowHighlighted()) {
       const visibleRowCount = await menuRows.filter({ visible: true }).count();
       for (let step = 0; step < visibleRowCount && !await rowHighlighted(); step += 1) {
         await page.keyboard.press("ArrowDown");
       }
     }
-    if (!await rowHighlighted()) {
-      throw new Error(`ChatGPT connector menu could not highlight ${JSON.stringify(this.config.appName)}`);
+    if (await rowHighlighted()) {
+      await page.keyboard.press("Enter");
+    } else {
+      // The current mention list exposes no highlight attribute; its rows are
+      // buttons, so activate the exact row directly. The selected-pill proof
+      // below still verifies the choice.
+      await appResult.click({ timeout: 10_000 });
     }
-    await page.keyboard.press("Enter");
     await captureDiagnostic?.("connector-choice-activated");
     // Selecting a connector replaces the Lexical composer subtree. Resolve the active composer
     // again instead of returning the pre-selection locator, otherwise the real turn can focus a
@@ -3458,15 +4436,11 @@ export class ChatGptBrowserWorker {
   ): Promise<void> {
     if (files.length === 0) return;
     const composer = await this.activeComposer(page);
-    const composerForm = composer.locator("xpath=ancestor::form[1]");
-    const input = page.locator('input[data-testid="upload-photos-input"]');
-    await input.waitFor({ state: "attached", timeout: 20_000 });
+    const composerForm = chatGptComposerContainer(composer);
+    const input = await resolveChatGptFileInput(page, composerForm, files);
     await input.setInputFiles(files);
     try {
-      await Promise.all(files.map(file => (
-        composerForm.getByRole("group", { name: file.name, exact: true })
-          .waitFor({ state: "visible", timeout: 60_000 })
-      )));
+      await chatGptWaitForAttachments(composerForm, files);
     } catch {
       const alerts = (await page.locator('[role="alert"]').allInnerTexts().catch(() => []))
         .map(text => text.replace(/\s+/g, " ").trim())
@@ -3476,13 +4450,107 @@ export class ChatGptBrowserWorker {
         + (alerts.length > 0 ? `: ${alerts.join(" | ")}` : ""),
       );
     }
-    const send = composerForm.getByTestId("send-button");
+    const send = chatGptComposerSendButton(composerForm);
     const deadline = Date.now() + 60_000;
     while (Date.now() < deadline) {
       if (await send.isEnabled().catch(() => false)) return;
       await new Promise(resolveSleep => setTimeout(resolveSleep, 100));
     }
     throw new Error("ChatGPT accepted the prompt attachments but did not make the message ready to send");
+  }
+
+  /**
+   * Download files ChatGPT generated inside the Temporary Chat before the
+   * surface is discarded. Best-effort: failures are reported in the returned
+   * Markdown instead of failing the completed turn. Diagnostics carry only
+   * element shape and href path patterns, never query tokens or cookies.
+   */
+  private async captureGeneratedFiles(
+    page: Page,
+    responseTurn: Locator,
+    traceId: string,
+  ): Promise<ChatGptCapturedFile[]> {
+    let descriptors: ChatGptDownloadCandidateDescriptor[];
+    try {
+      descriptors = await responseTurn.evaluate((root: Element) => {
+        const elements = Array.from(root.querySelectorAll('a, button, [role="button"]'));
+        return elements.map((element, index) => ({
+          index,
+          tag: element.tagName,
+          text: (element.textContent ?? "").trim().slice(0, 300),
+          href: element instanceof HTMLAnchorElement ? element.href : element.getAttribute("href"),
+          downloadAttr: element.getAttribute("download"),
+          ariaLabel: element.getAttribute("aria-label"),
+          title: element.getAttribute("title"),
+        }));
+      });
+    } catch {
+      return [];
+    }
+    const candidates = selectChatGptDownloadCandidates(descriptors);
+    if (candidates.length === 0) return [];
+    console.info(
+      `[chatgpt-web] browser turn ${traceId} file capture candidates=${JSON.stringify(candidates.map(candidate => candidate.diagnostic))}`,
+    );
+    const directory = join(getConfigDir(), "downloads", traceId);
+    mkdirSync(directory, { recursive: true });
+    const captured: ChatGptCapturedFile[] = [];
+    for (const candidate of candidates) {
+      captured.push(await this.captureGeneratedFile(page, responseTurn, candidate, directory));
+    }
+    return captured;
+  }
+
+  private async captureGeneratedFile(
+    page: Page,
+    responseTurn: Locator,
+    candidate: ChatGptDownloadCandidate,
+    directory: string,
+  ): Promise<ChatGptCapturedFile> {
+    const filename = sanitizeChatGptCaptureFilename(candidate.filename);
+    let target = join(directory, filename);
+    for (let suffix = 1; existsSync(target); suffix += 1) {
+      const dot = filename.lastIndexOf(".");
+      target = join(directory, dot > 0
+        ? `${filename.slice(0, dot)}-${suffix}${filename.slice(dot)}`
+        : `${filename}-${suffix}`);
+    }
+    try {
+      // Plain same-origin links: fetch through the browser context so the
+      // authenticated session applies without exposing credentials.
+      if (candidate.href && new URL(candidate.href).host === new URL(page.url()).host) {
+        const response = await page.context().request.get(candidate.href, { timeout: 60_000 });
+        if (!response.ok()) throw new Error(`HTTP ${response.status()}`);
+        const declared = Number(response.headers()["content-length"] ?? 0);
+        if (declared > CHATGPT_FILE_CAPTURE_MAX_BYTES) {
+          throw new Error(`file exceeds ${CHATGPT_FILE_CAPTURE_MAX_BYTES} byte capture cap`);
+        }
+        const body = await response.body();
+        if (body.length > CHATGPT_FILE_CAPTURE_MAX_BYTES) {
+          throw new Error(`file exceeds ${CHATGPT_FILE_CAPTURE_MAX_BYTES} byte capture cap`);
+        }
+        writeFileSync(target, body);
+        return { filename, savedPath: target, bytes: body.length };
+      }
+      // Buttons and sandbox links: click and take the browser download.
+      const element = responseTurn.locator('a, button, [role="button"]').nth(candidate.index);
+      const [download] = await Promise.all([
+        page.waitForEvent("download", { timeout: 30_000 }),
+        element.click({ timeout: 10_000 }),
+      ]);
+      await download.saveAs(target);
+      const bytes = statSync(target).size;
+      if (bytes > CHATGPT_FILE_CAPTURE_MAX_BYTES) {
+        rmSync(target, { force: true });
+        throw new Error(`file exceeds ${CHATGPT_FILE_CAPTURE_MAX_BYTES} byte capture cap`);
+      }
+      return { filename, savedPath: target, bytes };
+    } catch (error) {
+      return {
+        filename,
+        error: error instanceof Error ? error.message.slice(0, 160) : String(error).slice(0, 160),
+      };
+    }
   }
 
   private async responseDomSnapshot(
@@ -3539,8 +4607,8 @@ export class ChatGptBrowserWorker {
       // render a completed commentary Markdown root immediately before that live status container.
       // Final-answer Markdown follows the live status instead, so DOM order remains the semantic
       // boundary without relying on localized labels such as "Pro thinking".
-      const allMarkdownRoots = [...root.querySelectorAll<HTMLElement>(".markdown")]
-        .filter(candidate => !candidate.parentElement?.closest(".markdown"))
+      const allMarkdownRoots = [...root.querySelectorAll<HTMLElement>(".markdown, [data-markdown-text-style]")]
+        .filter(candidate => !candidate.parentElement?.closest(".markdown, [data-markdown-text-style]"))
         .filter(renderedInDom);
       const streamingStatusContainers = [...root.querySelectorAll<HTMLElement>("[data-streaming-response-status]")]
         .filter(renderedInDom);
@@ -3829,7 +4897,6 @@ export class ChatGptBrowserWorker {
     if (launcherReused && !turn.prepareResume) {
       throw new Error("Launcher reused a ChatGPT conversation without a continuation prompt");
     }
-    if (!externalHost) await turn.onPreparedSelected?.(launcherReused);
     let terminal: "completed" | "failed" | "aborted" = "completed";
     let terminalMessage: string | undefined;
     let originalError: unknown;
@@ -3862,8 +4929,14 @@ export class ChatGptBrowserWorker {
       });
     };
     try {
+      // Heartbeat from lease acquisition, not after prompt preparation:
+      // preparation of a large resumed chat can take most of the launcher's
+      // 60s heartbeat window, and the reaper killed healthy turns whose
+      // first heartbeat was still an interval away when the page loaded.
+      sendHeartbeat();
       heartbeatTimer = setInterval(sendHeartbeat, LAUNCHER_TURN_HEARTBEAT_INTERVAL_MS);
       heartbeatTimer.unref?.();
+      if (!externalHost) await turn.onPreparedSelected?.(launcherReused);
       return await this.runBrowserTurn(turn, surfaceId, undefined, {
         externalHost,
         previewEnabled: externalHost === "roxybrowser" && lease.previewEnabled === true,
@@ -4108,7 +5181,7 @@ export class ChatGptBrowserWorker {
       }
       await diagnostics.capture(page, reuseConversation ? "browser-page-retained" : "browser-page-acquired");
       console.info(
-        `[chatgpt-web] browser turn ${turn.traceId} opened (transport=${prepared.multipart ? `multipart-${prepared.multipart.parts.length}` : "inline"}, retained=${reuseConversation}, maxMessageChars=${maxMessageChars}, estimatedInputTokens=${estimatedInputTokens}, images=${prepared.images.length}, compactionTrimmedMessages=${prepared.trimmedCompactionMessages ?? 0})`,
+        `[chatgpt-web] browser turn ${turn.traceId} opened (transport=${prepared.multipart ? `multipart-${prepared.multipart.parts.length}` : "inline"}, retained=${reuseConversation}, maxMessageChars=${maxMessageChars}, estimatedInputTokens=${estimatedInputTokens}, images=${prepared.images.length}, compactionTrimmedMessages=${prepared.trimmedCompactionMessages ?? 0}, resumeTrimmedMessages=${prepared.trimmedResumeMessages ?? 0})`,
       );
       if (!reuseConversation) {
         await this.runStage(
@@ -4278,7 +5351,9 @@ export class ChatGptBrowserWorker {
       let capturedResponse = false;
       const sentAt = Date.now();
       const visibleTrace = new ChatGptVisibleTraceTracker();
-      const markdownBuffer = new ChatGptMarkdownBuffer();
+      const markdownBuffer = new ChatGptMarkdownBuffer(
+        turn.compaction ? undefined : markdown => linkifyChatGptMarkdown(markdown, turn.linkifyRoot),
+      );
       const checkpointStream = turn.captureLunaCheckpoint
         ? new ChatGptLunaCheckpointStream()
         : undefined;
@@ -4367,8 +5442,8 @@ export class ChatGptBrowserWorker {
           await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
           continue;
         }
-        const stop = page.locator(CHATGPT_STOP_BUTTON_SELECTOR).last();
-        const running = await stop.isVisible().catch(() => false);
+        const running = await page.locator(CHATGPT_GENERATION_RUNNING_SELECTOR)
+          .last().isVisible().catch(() => false);
         if (running) sawRunning = true;
         if (snapshot.responsePresent) {
           if (!capturedResponse) {
@@ -4467,6 +5542,17 @@ export class ChatGptBrowserWorker {
         await new Promise(resolveSleep => setTimeout(resolveSleep, 250));
       }
 
+      if (!turn.compaction && !page.isClosed()) {
+        const captured = await this.captureGeneratedFiles(page, responseTurn, turn.traceId)
+          .catch(() => [] as ChatGptCapturedFile[]);
+        if (captured.length > 0) {
+          const appended = appendChatGptCapturedFiles(finalText, captured);
+          if (appended !== finalText) {
+            turn.onTextDelta(appended.slice(finalText.replace(/\s+$/, "").length));
+            finalText = appended;
+          }
+        }
+      }
       if (this.context && this.config.browserHost === "managed-chrome") {
         const state = await this.context.storageState();
         atomicWriteFile(this.config.storageStatePath, `${JSON.stringify(state)}\n`);

@@ -226,6 +226,7 @@ export function createChatGptWebAdapter(
         : undefined;
       return {
         captureLunaCheckpoint,
+        ...(checkpointInput.applied ? { lunaCheckpointApplied: true } : {}),
         ...(experimentalMultipartParts !== undefined
           ? { experimentalMultipartParts }
           : {}),
@@ -287,6 +288,7 @@ export function createChatGptWebAdapter(
         onReasoningSummary: (text, continuation) => trace.push({ kind: "reasoning", text, ...(continuation ? { continuation: true } : {}) }),
         onCommentary: (text, continuation) => trace.push({ kind: "commentary", text, ...(continuation ? { continuation: true } : {}) }),
         onTextDelta: delta => text.push(delta),
+        ...(environment?.cwd ? { linkifyRoot: environment.cwd } : {}),
         ...(captureLunaCheckpoint ? {
           captureLunaCheckpoint: true,
           onLunaCheckpoint: captureCheckpoint,
@@ -330,6 +332,7 @@ export function createChatGptWebAdapter(
         onReasoningSummary: (text, continuation) => trace.push({ kind: "reasoning", text, ...(continuation ? { continuation: true } : {}) }),
         onCommentary: (text, continuation) => trace.push({ kind: "commentary", text, ...(continuation ? { continuation: true } : {}) }),
         onTextDelta: delta => text.push(delta),
+        ...(environment?.cwd ? { linkifyRoot: environment.cwd } : {}),
       });
       const physicalSettlement = worker.physicalSettlementFor(browserRun);
       const browser = finalizeCheckpoint(browserRun);
@@ -372,6 +375,7 @@ export function createChatGptWebAdapter(
     let tokenSettled = false;
     let activeToken: string | undefined;
     const prepareWith = async (input: CodexParsedRequest) => {
+      const prepareStartedAt = performance.now();
       const turnToken = activeToken ?? await broker.register(
         {
           ...environment,
@@ -403,6 +407,10 @@ export function createChatGptWebAdapter(
           turnToken,
           compileOptionsFor(input),
         );
+        console.info(
+          `[chatgpt-web] turn ${traceId} prepare durationMs=${Math.round(performance.now() - prepareStartedAt)}`
+          + ` messages=${input.context.messages.length} chars=${compiled.text.length}`,
+        );
         return { ...compiled, release: () => {} };
       } catch (error) {
         await broker.revoke(turnToken);
@@ -423,6 +431,7 @@ export function createChatGptWebAdapter(
       onReasoningSummary: (text, continuation) => trace.push({ kind: "reasoning", text, ...(continuation ? { continuation: true } : {}) }),
       onCommentary: (text, continuation) => trace.push({ kind: "commentary", text, ...(continuation ? { continuation: true } : {}) }),
       onTextDelta: delta => text.push(delta),
+      ...(environment?.cwd ? { linkifyRoot: environment.cwd } : {}),
       ...(externalProgress ? { externalProgress } : {}),
       ...(completionFence ? { completionFence } : {}),
       ...(captureLunaCheckpoint ? {
@@ -504,7 +513,8 @@ export function createChatGptWebAdapter(
         }
       }
       if (parsed._compactionRequest) {
-        const retainedCompactionSupported = configuredCapabilities.localToolsEnabled
+        const retainedCompactionSupported = parsed.modelId !== CHATGPT_WEB_LUNA_MODEL_ID
+          && configuredCapabilities.localToolsEnabled
           && configuredCapabilities.localToolTransport !== "responses"
           && broker instanceof TurnBroker
           && (provider.chatgptWeb?.browserHost === "roxybrowser"

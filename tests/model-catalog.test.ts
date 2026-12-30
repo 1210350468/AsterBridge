@@ -18,6 +18,7 @@ function source(): Record<string, unknown> {
         shell_type: "shell_command",
         visibility: "list",
         supported_in_api: true,
+        supports_image_detail_original: true,
         multi_agent_version: "v2",
         base_instructions: "native harness",
         supported_reasoning_levels: [
@@ -71,6 +72,7 @@ describe("native /models augmentation", () => {
         supported_reasoning_levels: [{ effort: route.codexEffort, description: route.displayName }],
         multi_agent_version: "v1",
         supported_in_api: true,
+        supports_image_detail_original: false,
         priority: CHATGPT_WEB_MODEL_PRIORITY,
         context_window: limits.contextWindow,
         max_context_window: limits.contextWindow,

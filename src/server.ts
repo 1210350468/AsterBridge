@@ -439,13 +439,10 @@ export async function responseRequest(
   }
 
   const compaction = parsed._compactionRequest === true;
-  if (compaction && route.backendModel === CHATGPT_WEB_LUNA_BACKEND_MODEL) {
-    return formatErrorResponse(
-      409,
-      "invalid_request_error",
-      "ChatGPT Web Luna uses a rolling checkpoint on every completed browser turn; separate Codex compaction is disabled for this route.",
-    );
-  }
+  // Luna normally carries continuity in its rolling checkpoint, but a resumed
+  // pre-existing chat has no checkpoint and can exceed the transport budget.
+  // Allow the dedicated compaction turn so such a chat can be resumed; the
+  // prompt compiler trims oldest history to Luna's browser budget.
   if (compaction) {
     // History compaction is a dedicated summarization turn. It must never bind the active Codex
     // tool bridge or continue an in-flight MCP round; the returned summary becomes the next turn's
@@ -747,13 +744,6 @@ export async function compactRequest(
   } catch (error) {
     return formatErrorResponse(400, "invalid_request_error", error instanceof Error ? error.message : String(error));
   }
-  if (route.backendModel === CHATGPT_WEB_LUNA_BACKEND_MODEL) {
-    return formatErrorResponse(
-      409,
-      "invalid_request_error",
-      "ChatGPT Web Luna uses a rolling checkpoint on every completed browser turn; separate Codex compaction is disabled for this route.",
-    );
-  }
   const input = Array.isArray(raw.input) ? raw.input : [];
   const headers = new Headers(req.headers);
   headers.set("content-type", "application/json");
@@ -803,7 +793,13 @@ export async function compactRequest(
     return formatErrorResponse(502, "invalid_response_error", "Compaction turn produced an empty summary");
   }
   const limits = resolveChatGptWebContextLimits(route.backendModel, route.adapterEffort, config);
-  const budget = planCompactV1Budget(limits.autoCompactTokenLimit, summary, raw);
+  // Luna's catalog auto-compact limit is its model window, but the next
+  // browser turn must fit the 28,000-token transport budget; plan the
+  // replacement history against that ceiling so resume does not re-overflow.
+  const effectiveCompactLimit = route.backendModel === CHATGPT_WEB_LUNA_BACKEND_MODEL
+    ? 28_000
+    : limits.autoCompactTokenLimit;
+  const budget = planCompactV1Budget(effectiveCompactLimit, summary, raw);
   console.error(
     `[asterbridge:compaction] model=${route.slug} autoCompact=${budget.autoCompactTokenLimit} stableHarness=${budget.stableHarnessReserveTokens} summary=${budget.summaryTokens} headroom=${budget.postCompactHeadroomTokens} retained=${budget.retainedHistoryTokenBudget}`,
   );

@@ -308,6 +308,7 @@ class RuntimeSupervisor {
     browserDescriptorPath,
     launcherProfile = "production",
     publishOperation,
+    onChildExit,
     runtimeInvocationFactory = runtimeInvocation,
   }) {
     this.app = app;
@@ -322,6 +323,7 @@ class RuntimeSupervisor {
     }
     this.launcherProfile = launcherProfile;
     this.publishOperation = publishOperation;
+    this.onChildExit = onChildExit;
     this.runtimeInvocationFactory = runtimeInvocationFactory;
     this.configPath = path.join(coreHome, "config.json");
     this.statePath = path.join(coreHome, "runtime", "launcher-supervisor.json");
@@ -506,8 +508,12 @@ class RuntimeSupervisor {
       const statePersisted = this.tryWriteState(expected ? "stopping" : "degraded", detail);
       this.logger[expected ? "info" : "error"](
         error ? `runtime.${name}_spawn_failed` : `runtime.${name}_exited`,
-        error ? { message: error.message } : { code, signal },
+        error ? { message: error.message } : {
+          code, signal, expected, restartable,
+          lastOutput: this.lastChildOutput[name] || null,
+        },
       );
+      try { this.onChildExit?.(name, { code, signal, expected }); } catch {}
       if (!expected && restartable && statePersisted) this.scheduleRecovery(name);
     };
     child.once("error", (error) => {
@@ -567,8 +573,9 @@ class RuntimeSupervisor {
       && (!requireAccepting || body?.accepting_turns === true);
   }
 
-  async waitForProxy(config, timeoutMs = 20_000) {
+  async waitForProxy(config, timeoutMs = 60_000) {
     const deadline = Date.now() + timeoutMs;
+    let lastHealth = null;
     while (Date.now() < deadline) {
       const daemon = this.daemon;
       if (!daemon) {
@@ -578,10 +585,24 @@ class RuntimeSupervisor {
         await sleep(50);
         continue;
       }
-      if (await this.proxyHealth(config, 2_000, daemon.pid, true)) return;
+      const body = await this.proxyHealthPayload(config, 2_000);
+      if (body) {
+        lastHealth = {
+          service: body.service ?? null, status: body.status ?? null,
+          mode: body.mode ?? null, version: body.version ?? null,
+          pid: body.pid ?? null, expectedPid: daemon.pid,
+          acceptingTurns: body.accepting_turns ?? null,
+          expectedMode: config.mode, expectedVersion: config.releaseVersion,
+        };
+        if (body.service === "codex-chatgpt-web" && body.status === "ok"
+          && body.mode === config.mode && body.version === config.releaseVersion
+          && body.pid === daemon.pid && body.accepting_turns === true) return;
+      }
       await sleep(200);
     }
-    throw new Error(`Responses proxy did not become healthy on 127.0.0.1:${config.port} within ${timeoutMs}ms`);
+    this.logger.error("runtime.daemon_health_timeout", { timeoutMs, lastHealth });
+    throw new Error(`Responses proxy did not become healthy on 127.0.0.1:${config.port} within ${timeoutMs}ms`
+      + (lastHealth ? ` (last health: ${JSON.stringify(lastHealth)})` : " (no health response)"));
   }
 
   async readTunnelHealth(config) {

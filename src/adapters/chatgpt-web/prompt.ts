@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import { namespacedToolName, type CodexAssistantContentPart, type CodexContentPart, type CodexMessage, type CodexParsedRequest } from "../../types";
-import { isOnePixelPngDataUrl, isReadableCompactionSummaryText } from "../../responses/compaction";
+import { isOnePixelPngDataUrl, isReadableCompactionSummaryText, OPAQUE_COMPACTION_NOTE } from "../../responses/compaction";
+import { CHATGPT_WEB_PLATFORM_RESERVE_TOKENS } from "../../chatgpt-web-models";
+import { estimateTokens } from "../../lib/token-estimate";
 import { CHATGPT_WEB_LUNA_MODEL_ID, resolveChatGptWebModelMode, type ChatGptWebCapabilities } from "./model";
 import { directToolBridgePromptContract } from "./direct-tool-bridge";
 import {
@@ -21,10 +23,14 @@ export interface CompiledChatGptWebPrompt {
   multipart?: ChatGptWebMultipartPrompt;
   /** Oldest history items removed by native-style compaction fit recovery; absent on normal turns. */
   trimmedCompactionMessages?: number;
+  /** Oldest retained-history items removed so a resumed Luna turn fits its transport budget. */
+  trimmedResumeMessages?: number;
 }
 
 export interface CompileChatGptWebPromptOptions {
   captureLunaCheckpoint?: boolean;
+  /** True when a rolling checkpoint already replaced completed Luna history; never trim those turns. */
+  lunaCheckpointApplied?: boolean;
   experimentalMultipartParts?: ChatGptWebMultipartPartCount;
   /** Required binding for the connectorless native Responses tool bridge. */
   directToolBinding?: string;
@@ -161,6 +167,14 @@ export const CHATGPT_MAX_INPUT_IMAGES = 10;
  */
 export const CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET = 110_000;
 
+/**
+ * Luna's measured browser transport budget is 28,000 estimated input tokens
+ * including the platform reserve (see input-tokens.ts). A Luna compaction
+ * turn must fit inside it with headroom for the summary, so oldest history is
+ * trimmed against this tighter ceiling instead of the generic byte budget.
+ */
+export const CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET = 27_000;
+
 export function chatGptPromptJsonBytes(text: string): number {
   return Buffer.byteLength(JSON.stringify(text), "utf8");
 }
@@ -281,6 +295,32 @@ function messageEnvelope(
   return { role: message.role, content: inputContent(message.content, images, budget) };
 }
 
+interface MessageTrimCost {
+  tokens: number;
+  jsonBytes: number;
+  images: number;
+}
+
+/**
+ * Approximate per-message transport cost, computed once per message so history
+ * trimming can drop a whole batch at a time. Rebuilding and re-tokenizing the
+ * full prompt after dropping a single message is O(n^2): a resumed chat
+ * trimming ~250 messages took tens of seconds before the browser page stage.
+ * Callers verify the exact compiled prompt after each batch and drop more if
+ * the approximation (image-cap effects, JSON nesting) under-saved.
+ */
+function messageTrimCost(message: CodexMessage, modelId: string): MessageTrimCost {
+  const images: ChatGptWebPromptImage[] = [];
+  const envelopeJson = JSON.stringify(
+    messageEnvelope(message, images, { seen: 0, dropped: 0 }),
+  );
+  return {
+    tokens: estimateTokens(envelopeJson, modelId),
+    jsonBytes: chatGptPromptJsonBytes(envelopeJson),
+    images: images.length,
+  };
+}
+
 type MultipartContextRecord =
   | { kind: "system"; system_index: number; content: string }
   | { kind: "message"; message_index: number; message: Record<string, unknown> };
@@ -363,9 +403,9 @@ export function compileChatGptWebPrompt(
   if (multipartEnabled && parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID) {
     throw new Error("Bigger Context is unavailable for Luna because its accumulated browser transcript still shares one 28,000-token transport budget");
   }
-  if (parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID && parsed._compactionRequest) {
-    throw new Error("ChatGPT Luna uses rolling checkpoints and does not accept a separate compaction turn");
-  }
+  // Luna compaction is the recovery path for a resumed chat that has no
+  // rolling checkpoint; it runs as the same isolated summarization turn,
+  // trimmed to Luna's transport budget below.
   if (captureLunaCheckpoint && (parsed.modelId !== CHATGPT_WEB_LUNA_MODEL_ID || parsed._compactionRequest)) {
     throw new Error("Rolling checkpoints are supported only for normal ChatGPT Luna turns");
   }
@@ -426,10 +466,20 @@ export function compileChatGptWebPrompt(
     ? directToolBridge
       ? [
         ...directToolBridgePromptContract(parsed, options!.directToolBinding!),
+        "Never deliver files through ChatGPT-native file generation, code-interpreter downloads, or download links: this Temporary Chat is discarded after the turn and only your Markdown answer returns to Codex, so such files are lost. Always create or modify files through the Responses bridge tools on the user's computer so Codex can return them; if you already generated a file inside ChatGPT, recreate it with those tools before answering.",
+        "When referencing a created or modified file in the final answer, always format it as a Markdown link with its absolute path using forward slashes, e.g. [226_tooth_gear.3mf](C:/Users/Ian/Documents/ChatGPT/pet/226_tooth_gear.3mf), so Codex renders a working download/open link. Never present a deliverable file as only a bold filename or a bare Windows path.",
+        "The same rule covers every local file or directory you mention, not only deliverables: always a Markdown link with the absolute forward-slash path, e.g. [upstream](C:/Users/Ian/project/upstream). Never emit a local path as a code span, bold text, a bare Windows path, or a workspace-relative path such as upstream/bin/tool.exe — resolve relative paths against the workspace root and link the absolute path.",
+        "For a directory tree, link the root directory as a Markdown link on its own line first, then show the tree in a fenced code block below it; never put the only mention of a directory inside a code span or tree.",
+        "Link a Git branch name to its repository branch URL when the remote is known, e.g. [codex/audit-and-fixes](https://github.com/owner/repo/tree/codex/audit-and-fixes); when the remote is unknown, leave the branch name as plain text rather than inventing a URL.",
         ...imageGenerationContract.map(line => line.replaceAll("call codex_tool_call with wire_name", "request the Responses bridge tool with wire_name").replaceAll("codex_tool_call ->", "Responses bridge ->")),
       ]
       : [
         "For local work required by the task, use the attached Codex Native tools directly according to their declared descriptions and schemas.",
+        "Never deliver files through ChatGPT-native file generation, code-interpreter downloads, or download links: this Temporary Chat is discarded after the turn and only your Markdown answer returns to Codex, so such files are lost. Always create or modify files with the Codex Native tools on the user's computer so Codex can return them; if you already generated a file inside ChatGPT, recreate it with those tools before answering.",
+        "When referencing a created or modified file in the final answer, always format it as a Markdown link with its absolute path using forward slashes, e.g. [226_tooth_gear.3mf](C:/Users/Ian/Documents/ChatGPT/pet/226_tooth_gear.3mf), so Codex renders a working download/open link. Never present a deliverable file as only a bold filename or a bare Windows path.",
+        "The same rule covers every local file or directory you mention, not only deliverables: always a Markdown link with the absolute forward-slash path, e.g. [upstream](C:/Users/Ian/project/upstream). Never emit a local path as a code span, bold text, a bare Windows path, or a workspace-relative path such as upstream/bin/tool.exe — resolve relative paths against the workspace root and link the absolute path.",
+        "For a directory tree, link the root directory as a Markdown link on its own line first, then show the tree in a fenced code block below it; never put the only mention of a directory inside a code span or tree.",
+        "Link a Git branch name to its repository branch URL when the remote is known, e.g. [codex/audit-and-fixes](https://github.com/owner/repo/tree/codex/audit-and-fixes); when the remote is unknown, leave the branch name as plain text rather than inventing a URL.",
         "Do not call Codex Native tools for work that is fully answerable from the supplied context alone, such as echoing or formatting text, trivial arithmetic, or recalling prior conversation content. Honor an explicit user request not to use tools unless a higher-priority instruction or the requested operation genuinely requires one.",
         "Use actual Codex Native results as evidence for local observations and effects, and keep calling tools until the requested work is complete and verified.",
         ...imageGenerationContract,
@@ -439,6 +489,8 @@ export function compileChatGptWebPrompt(
       "Use any ChatGPT-native capabilities available in this chat—including web search, browsing, research, and other first-party tools—whenever they help complete the request. The missing local-computer bridge says nothing about whether those ChatGPT capabilities are available.",
       "The task history below already contains everything Codex collected from the user's local workspace. Treat prior local tool results as authoritative snapshots of that earlier work.",
       "Do not claim a new local inspection, command, edit, or verification unless it actually appears in the task history. If the latest request requires fresh local-computer access or a local mutation, state only that exact limitation instead of inventing success.",
+      "When mentioning a local file or directory from the task history, format it as a Markdown link with its absolute forward-slash path, never as a code span, bold text, bare path, or workspace-relative path; link a directory-tree root before showing the tree in a code block, and link branch names to their repository branch URL only when the remote is known.",
+      "Do not offer ChatGPT-native generated files or download links as deliverables: this Temporary Chat is discarded after the turn and only your Markdown answer returns to Codex. If the task needs a file created, say that Browser-only mode cannot write files on the user's computer instead of offering a download.",
       "Otherwise perform the full requested research, analysis, or synthesis with every capability actually available to you; do not stop at a plan or progress report.",
     ];
   const checkpointContract = captureLunaCheckpoint
@@ -526,28 +578,167 @@ export function compileChatGptWebPrompt(
   let sourceMessages = withoutSupersededModelSwitchContracts(parsed.context.messages);
   const initialMessageCount = sourceMessages.length;
   let compiled = build(sourceMessages);
-  if (!parsed._compactionRequest) return compiled;
+  if (!parsed._compactionRequest) {
+    // A resumed Luna chat with no rolling checkpoint can carry Codex retained
+    // history (post-compaction user messages plus images) far beyond Luna's
+    // browser transport ceiling. Codex then prompts to compact again, but
+    // compaction cannot shrink retained history below that ceiling, so the
+    // bridge trims oldest retained history itself. Checkpoint-applied turns
+    // already carry bounded history and are left untouched, as are Sol modes.
+    if (parsed.modelId !== CHATGPT_WEB_LUNA_MODEL_ID || options?.lunaCheckpointApplied) {
+      return compiled;
+    }
+    const estimatedResumeInputTokens = (candidate: CompiledChatGptWebPrompt): number => (
+      CHATGPT_WEB_PLATFORM_RESERVE_TOKENS
+      + estimateTokens(candidate.text, parsed.modelId)
+      + candidate.images.reduce(
+        (total, image) => total + (image.detail === "original" ? 8_192 : 4_096),
+        0,
+      )
+    );
+    if (estimatedResumeInputTokens(compiled) <= CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET) {
+      return compiled;
+    }
+    const latestUserIndex = sourceMessages.reduce(
+      (latest, message, index) => message.role === "user" ? index : latest,
+      -1,
+    );
+    const isProtected = (message: CodexMessage, index: number): boolean => {
+      if (index >= latestUserIndex && latestUserIndex >= 0) return true;
+      if (message.role === "developer") return true;
+      const text = plainMessageText(message);
+      if (text === undefined) return false;
+      if (isReadableCompactionSummaryText(text)) return true;
+      const plain: string = text;
+      return plain.trim() === OPAQUE_COMPACTION_NOTE
+        || plain.trimStart().startsWith("<environment_context>");
+    };
+    const trimStartedAt = performance.now();
+    let entries = sourceMessages.map((message, index) => ({
+      message,
+      index,
+      protected: isProtected(message, index),
+      cost: undefined as MessageTrimCost | undefined,
+    }));
+    let trimmedResumeMessages = 0;
+    let trimBuilds = 0;
+    const buildTrimmed = (): CompiledChatGptWebPrompt => {
+      trimBuilds += 1;
+      const marker: CodexMessage = {
+        role: "user",
+        content: `[AsterBridge resume note: the oldest ${trimmedResumeMessages} retained history message(s) were omitted because they exceeded the Luna browser transport budget. The compaction summary and latest request below are preserved; earlier retained messages and their images are unavailable.]`,
+        timestamp: entries[0]?.message.timestamp ?? 0,
+      };
+      return build([marker, ...entries.map(entry => entry.message)]);
+    };
+    // Drop in batches sized by precomputed per-message costs, then verify the
+    // exact compiled prompt. Dropping one message per rebuild/re-tokenize
+    // made turn startup grow quadratically with retained history.
+    let excessTokens = estimatedResumeInputTokens(compiled)
+      - CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET;
+    while (excessTokens > 0) {
+      const totalImages = entries.reduce(
+        (total, entry) => total + countChatGptContextImages([entry.message]), 0);
+      let droppedImages = 0;
+      let savedTokens = 0;
+      const target = excessTokens + 256;
+      const kept: typeof entries = [];
+      let droppedThisBatch = 0;
+      for (const entry of entries) {
+        if (savedTokens < target && !entry.protected) {
+          entry.cost ??= messageTrimCost(entry.message, parsed.modelId);
+          const includedBefore = Math.min(CHATGPT_MAX_INPUT_IMAGES, totalImages - droppedImages);
+          droppedImages += entry.cost.images;
+          const includedAfter = Math.min(CHATGPT_MAX_INPUT_IMAGES, totalImages - droppedImages);
+          savedTokens += entry.cost.tokens
+            + Math.max(0, includedBefore - includedAfter) * 4_096;
+          droppedThisBatch += 1;
+          continue;
+        }
+        kept.push(entry);
+      }
+      if (droppedThisBatch === 0) break;
+      entries = kept;
+      trimmedResumeMessages += droppedThisBatch;
+      compiled = buildTrimmed();
+      excessTokens = estimatedResumeInputTokens(compiled)
+        - CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET;
+    }
+    if (trimmedResumeMessages > 0) {
+      console.info(
+        `[chatgpt-web] Luna resume trim dropped=${trimmedResumeMessages} builds=${trimBuilds}`
+        + ` durationMs=${Math.round(performance.now() - trimStartedAt)}`,
+      );
+    }
+    // If the protected payload alone still exceeds the ceiling, return the
+    // trimmed prompt and let the browser-worker's measured-budget assertion
+    // fail closed before anything is submitted.
+    return trimmedResumeMessages > 0 ? { ...compiled, trimmedResumeMessages } : compiled;
+  }
 
   // Multipart compaction uses the same per-message staging limits as ordinary Bigger Context
   // turns. Applying the legacy single-message byte cap here would silently discard context that
   // the staged transport can carry.
   if (compiled.multipart) return compiled;
 
+  const isLunaCompaction = parsed.modelId === CHATGPT_WEB_LUNA_MODEL_ID;
+  const estimatedInputTokens = (): number => (
+    CHATGPT_WEB_PLATFORM_RESERVE_TOKENS
+    + estimateTokens(compiled.text, parsed.modelId)
+    + compiled.images.length * 4_096
+  );
   const exceedsCompactionBudget = (): boolean => (
     chatGptPromptJsonBytes(compiled.text) > CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET
+    || (isLunaCompaction && estimatedInputTokens() > CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET)
   );
 
   // A cumulative checkpoint can be the only surviving account of earlier work. Preserve the
   // newest one and the final compaction instruction; trim other history in original order.
+  // Drop in batches sized by precomputed per-message costs and verify the exact compiled
+  // prompt after each batch; one rebuild/re-tokenize per dropped message made compaction
+  // startup quadratic in history size.
   let checkpointIndex = sourceMessages.findLastIndex(message =>
     message.role === "user" && isReadableCompactionSummaryText(plainMessageText(message))
   );
+  const compactionTrimStartedAt = performance.now();
+  let compactionTrimBuilds = 0;
   while (exceedsCompactionBudget() && sourceMessages.length > 1) {
-    const discardIndex = checkpointIndex === 0 ? 1 : 0;
-    if (discardIndex === sourceMessages.length - 1) break;
-    sourceMessages.splice(discardIndex, 1);
-    if (checkpointIndex > discardIndex) checkpointIndex -= 1;
+    const byteExcess = chatGptPromptJsonBytes(compiled.text)
+      - CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET;
+    const tokenExcess = isLunaCompaction
+      ? estimatedInputTokens() - CHATGPT_LUNA_COMPACTION_INPUT_TOKEN_BUDGET
+      : 0;
+    const totalImages = countChatGptContextImages(sourceMessages);
+    let droppedImages = 0;
+    let savedBytes = 0;
+    let savedTokens = 0;
+    const dropIndexes = new Set<number>();
+    for (let index = 0; index < sourceMessages.length - 1; index += 1) {
+      if (index === checkpointIndex) continue;
+      if (savedBytes >= Math.max(0, byteExcess) + (byteExcess > 0 ? 1_024 : 0)
+        && savedTokens >= Math.max(0, tokenExcess) + (tokenExcess > 0 ? 256 : 0)) break;
+      const cost = messageTrimCost(sourceMessages[index]!, parsed.modelId);
+      const includedBefore = Math.min(CHATGPT_MAX_INPUT_IMAGES, totalImages - droppedImages);
+      droppedImages += cost.images;
+      const includedAfter = Math.min(CHATGPT_MAX_INPUT_IMAGES, totalImages - droppedImages);
+      savedBytes += cost.jsonBytes;
+      savedTokens += cost.tokens + Math.max(0, includedBefore - includedAfter) * 4_096;
+      dropIndexes.add(index);
+    }
+    if (dropIndexes.size === 0) break;
+    sourceMessages = sourceMessages.filter((_, index) => !dropIndexes.has(index));
+    checkpointIndex = sourceMessages.findLastIndex(message =>
+      message.role === "user" && isReadableCompactionSummaryText(plainMessageText(message))
+    );
+    compactionTrimBuilds += 1;
     compiled = build(sourceMessages, initialMessageCount - sourceMessages.length);
+  }
+  if (compactionTrimBuilds > 0) {
+    console.info(
+      `[chatgpt-web] compaction trim dropped=${initialMessageCount - sourceMessages.length}`
+      + ` builds=${compactionTrimBuilds}`
+      + ` durationMs=${Math.round(performance.now() - compactionTrimStartedAt)}`,
+    );
   }
   const encodedBytes = chatGptPromptJsonBytes(compiled.text);
   if (exceedsCompactionBudget()) {

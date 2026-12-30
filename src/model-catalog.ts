@@ -84,6 +84,9 @@ export function buildChatGptWebModel(
     display_name: route.displayName,
     description: route.description,
     input_modalities: ["text", "image"],
+    // The browser transport cannot honor original-detail image requests; do
+    // not let Codex retain history assuming 8k-token originals are supported.
+    supports_image_detail_original: false,
     visibility: "list",
     // These slugs are implemented by this local Responses-compatible bridge. Marking them false
     // makes Codex drop them from spawn_agent whenever openai_base_url points at the bridge.

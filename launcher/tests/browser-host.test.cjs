@@ -246,8 +246,91 @@ test("hidden turn tabs retain an operational viewport without revealing the brow
 
   assert.deepEqual(events, [
     ["home", false],
-    ["bounds", { x: 0, y: 0, width: 1120, height: 720 }],
+    ["bounds", { x: 0, y: 0, width: 1440, height: 900 }],
     ["visible", false],
+  ]);
+});
+
+test("visible turn tabs keep a minimum desktop viewport in a narrow window", () => {
+  const events = [];
+  const tab = {
+    id: "tab-narrow-viewport",
+    view: {
+      setBounds: bounds => events.push(["bounds", bounds]),
+      setVisible: visible => events.push(["visible", visible]),
+    },
+  };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    visible: true,
+    surfaceActive: true,
+    boundsReady: true,
+    // 868x642 collapsed ChatGPT's Think toggle into the model selector.
+    bounds: { x: 0, y: 0, width: 868, height: 642 },
+    selectedTabId: tab.id,
+    turnTabs: new Map([[tab.id, tab]]),
+    authView: null,
+    window: {
+      getContentSize: () => [868, 642],
+      isMinimized: () => false,
+      isVisible: () => true,
+    },
+    view: { setVisible: visible => events.push(["home", visible]) },
+  });
+
+  BrowserHost.prototype.syncViewVisibility.call(fixture);
+
+  assert.deepEqual(events, [
+    ["home", false],
+    ["bounds", { x: 0, y: 0, width: 1440, height: 900 }],
+    ["visible", true],
+  ]);
+});
+
+test("selected running turn view stays visible with desktop bounds while window is minimized", () => {
+  const events = [];
+  const tab = {
+    id: "tab-minimized-viewport",
+    traceId: "trace_minimized",
+    status: "running",
+    view: {
+      setBounds: bounds => events.push(["bounds", bounds]),
+      setVisible: visible => events.push(["visible", visible]),
+    },
+  };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    visible: true,
+    surfaceActive: true,
+    boundsReady: true,
+    bounds: { x: 0, y: 0, width: 1600, height: 1000 },
+    selectedTabId: tab.id,
+    turnTabs: new Map([[tab.id, tab]]),
+    authView: null,
+    window: {
+      getContentSize: () => [0, 0],
+      isMinimized: () => true,
+      isVisible: () => false,
+    },
+    view: { setVisible: visible => events.push(["home", visible]) },
+    logger: { info: (event, detail) => events.push([event, detail]) },
+  });
+
+  BrowserHost.prototype.syncViewVisibility.call(fixture);
+
+  // Bounds stay desktop-sized and the view stays visible: a hidden view in
+  // a minimized window reports a 0x0 page viewport despite its bounds.
+  assert.deepEqual(events, [
+    ["home", false],
+    ["bounds", { x: 0, y: 0, width: 1440, height: 900 }],
+    ["visible", true],
+    ["browser.turn_bounds", {
+      tabId: tab.id,
+      traceId: tab.traceId,
+      width: 1440,
+      height: 900,
+      viewVisible: true,
+      windowUsable: false,
+      boundsReady: true,
+    }],
   ]);
 });
 
@@ -1063,6 +1146,38 @@ test("expiry cancellation preserves a changed owner and a failed cancellation st
   }
 });
 
+test("reaper spares a bootstrap-ready tab with recent page activity despite an old heartbeat", () => {
+  const tab = {
+    id: "tab-active",
+    traceId: "trace_active",
+    helperPid: 666,
+    status: "running",
+    loading: false,
+    bootstrapReady: true,
+    bootstrapDeadlineAt: 100,
+    lastHeartbeatAt: 100,
+    lastActivityAt: 1_000_000,
+    view: { webContents: { isDestroyed: () => false, close() {} } },
+  };
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    turnTabs: new Map([[tab.id, tab]]),
+    closedTurnOwners: new Map(),
+    selectedTabId: tab.id,
+    window: { contentView: { removeChildView() {} } },
+    syncViewVisibility() {},
+    snapshot: () => ({ tabs: [] }),
+    publishState() {},
+    writeDescriptor() {},
+    logger: { warn() {}, info() {} },
+  });
+  // Heartbeat is far past the 60s window, but the page was active 1s ago.
+  BrowserHost.prototype.reapExpiredTurnTabs.call(fixture, 1_001_000);
+  assert.equal(fixture.turnTabs.size, 1);
+  // Once activity also goes stale past the window, the tab is reaped.
+  BrowserHost.prototype.reapExpiredTurnTabs.call(fixture, 1_061_000);
+  assert.equal(fixture.turnTabs.size, 0);
+});
+
 test("removing the final turn tab hides an uninitialized idle host instead of exposing gray content", () => {
   const calls = [];
   const tab = {
@@ -1584,4 +1699,18 @@ test("failed and aborted browser turns release their tab slots", async () => {
     assert.equal(tab.status, status === "aborted" ? "aborted" : "error");
     assert.equal(closed, true);
   }
+});
+
+test("clearTurnTabs removes orphan tabs and reselects home", () => {
+  const removed = [];
+  const fixture = Object.assign(Object.create(BrowserHost.prototype), {
+    turnTabs: new Map([["t1", { id: "t1" }], ["t2", { id: "t2" }]]),
+    selectedTabId: "t2",
+    logger: { info() {} },
+    removeTurnTab(tab) { removed.push(tab.id); this.turnTabs.delete(tab.id); },
+    syncViewVisibility() {}, snapshot: () => ({}), publishState() {}, writeDescriptor() {},
+  });
+  BrowserHost.prototype.clearTurnTabs.call(fixture, "daemon-exit");
+  assert.deepEqual(removed, ["t1", "t2"]);
+  assert.equal(fixture.selectedTabId, "home");
 });

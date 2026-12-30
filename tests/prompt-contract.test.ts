@@ -12,6 +12,8 @@ import {
 import { biggerContextPartCount } from "../src/adapters/chatgpt-web/usage";
 import { CHATGPT_WEB_LUNA_MODEL_ID, CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
 import { SUMMARY_PREFIX } from "../src/responses/compaction";
+import { estimateCompiledChatGptWebInputTokens } from "../src/adapters/chatgpt-web/input-tokens";
+import { assertChatGptWebInputWithinLimits } from "../src/adapters/chatgpt-web/browser-worker";
 import type { CodexParsedRequest } from "../src/types";
 
 function request(reasoning: "low" | "medium" | "high" | "xhigh" | "max"): CodexParsedRequest {
@@ -104,6 +106,34 @@ test("Full-mode prompts route image requests through outer Codex image_gen even 
   );
   expect(readOnly.text).not.toContain("image_gen__imagegen");
   expect(readOnly.text).not.toContain("Do not tell the user to switch to a normal ChatGPT conversation");
+});
+
+test("file delivery contract: tools in Full mode, no downloads in Browser-only", () => {
+  const token = "turn_12345678901234567890123456789012";
+  const full = compileChatGptWebPrompt(
+    request("low"),
+    { localToolsEnabled: true, solAvailable: true, proAvailable: false },
+    token,
+  );
+  expect(full.text).toContain("Never deliver files through ChatGPT-native file generation");
+  expect(full.text).toContain("Always create or modify files with the Codex Native tools");
+  expect(full.text).toContain("always format it as a Markdown link with its absolute path using forward slashes");
+  expect(full.text).toContain("[226_tooth_gear.3mf](C:/Users/Ian/Documents/ChatGPT/pet/226_tooth_gear.3mf)");
+  expect(full.text).toContain("Never present a deliverable file as only a bold filename or a bare Windows path");
+  expect(full.text).toContain("every local file or directory you mention");
+  expect(full.text).toContain("Never emit a local path as a code span");
+  expect(full.text).toContain("link the root directory as a Markdown link");
+  expect(full.text).toContain("repository branch URL when the remote is known");
+  expect(full.text).not.toContain("Browser-only mode cannot write files");
+
+  const browserOnly = compileChatGptWebPrompt(
+    request("low"),
+    { localToolsEnabled: false, solAvailable: true, proAvailable: false },
+  );
+  expect(browserOnly.text).toContain("Do not offer ChatGPT-native generated files or download links");
+  expect(browserOnly.text).toContain("Browser-only mode cannot write files on the user's computer");
+  expect(browserOnly.text).not.toContain("Always create or modify files with the Codex Native tools");
+  expect(browserOnly.text).not.toContain("Markdown link with its absolute path");
 });
 
 test("Pro preserves the same native Codex delegation contract as Extra High", () => {
@@ -359,14 +389,96 @@ test("Web compaction preserves the newest cumulative checkpoint before trimming 
   expect(chatGptPromptJsonBytes(compiled.text)).toBeLessThanOrEqual(CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET);
 });
 
-test("Luna rejects a separate compaction prompt because continuity is already rolling", () => {
+test("Luna compaction compiles and trims oldest history to its transport budget", () => {
   const compact = request("low");
   compact.modelId = CHATGPT_WEB_LUNA_MODEL_ID;
   compact._compactionRequest = true;
-  expect(() => compileChatGptWebPrompt(
+  compact.context.systemPrompt = [];
+  compact.context.messages = [
+    { role: "user", content: `ancient-history-${"a".repeat(60_000)}`, timestamp: 1 },
+    { role: "assistant", content: [{ type: "text", text: `old-answer-${"b".repeat(60_000)}` }], timestamp: 2 },
+    { role: "user", content: "latest-user-request-preserved", timestamp: 3 },
+    { role: "user", content: "checkpoint-now", timestamp: 4 },
+  ];
+  const compiled = compileChatGptWebPrompt(
     compact,
     { localToolsEnabled: false, solAvailable: false, proAvailable: false },
-  )).toThrow("does not accept a separate compaction turn");
+  );
+  expect(compiled.trimmedCompactionMessages).toBeGreaterThan(0);
+  expect(compiled.text).not.toContain("ancient-history-");
+  expect(compiled.text).toContain("latest-user-request-preserved");
+  expect(compiled.text).toContain("checkpoint-now");
+  expect(compiled.text).toContain("earlier history items were omitted to fit this compaction request");
+  expect(chatGptPromptJsonBytes(compiled.text)).toBeLessThanOrEqual(CHATGPT_COMPACTION_PROMPT_JSON_BYTE_BUDGET);
+});
+
+test("resumed Luna normal turn trims oldest retained history, preserving summary and latest", () => {
+  const resumed = (reasoning: "low" | "medium"): CodexParsedRequest => ({
+    modelId: CHATGPT_WEB_LUNA_MODEL_ID,
+    context: {
+      systemPrompt: ["preserve-system-harness"],
+      messages: [
+        { role: "developer", content: "preserve-developer-harness", timestamp: 1 },
+        { role: "user", content: `${SUMMARY_PREFIX}\n\nsummary-state-preserved`, timestamp: 2 },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: `retained-oldest-${"a".repeat(60_000)}` },
+            { type: "image", imageUrl: "data:image/png;base64,retained-oldest-image" },
+          ],
+          timestamp: 3,
+        },
+        { role: "user", content: `retained-newer-${"b".repeat(60_000)}`, timestamp: 4 },
+        { role: "user", content: "latest-request-preserved", timestamp: 5 },
+      ],
+    },
+    stream: true,
+    options: { reasoning },
+  });
+  const capabilities = { localToolsEnabled: false, solAvailable: false, proAvailable: false };
+  for (const reasoning of ["low", "medium"] as const) {
+    const compiled = compileChatGptWebPrompt(resumed(reasoning), capabilities);
+    expect(compiled.trimmedResumeMessages).toBeGreaterThan(0);
+    expect(compiled.text).toContain("preserve-system-harness");
+    expect(compiled.text).toContain("preserve-developer-harness");
+    expect(compiled.text).toContain("summary-state-preserved");
+    expect(compiled.text).toContain("latest-request-preserved");
+    expect(compiled.text).not.toContain("retained-oldest-");
+    expect(compiled.text).toContain("retained history message(s) were omitted");
+    expect(compiled.images).toEqual([]);
+    expect(estimateCompiledChatGptWebInputTokens(compiled, CHATGPT_WEB_LUNA_MODEL_ID))
+      .toBeLessThanOrEqual(27_000);
+  }
+  const checkpointApplied = compileChatGptWebPrompt(resumed("low"), capabilities, undefined, {
+    lunaCheckpointApplied: true,
+  });
+  expect(checkpointApplied.trimmedResumeMessages).toBeUndefined();
+  expect(checkpointApplied.text).toContain("retained-oldest-");
+});
+
+test("resumed Luna turn fails closed when protected payload alone exceeds the budget", () => {
+  const parsed: CodexParsedRequest = {
+    modelId: CHATGPT_WEB_LUNA_MODEL_ID,
+    context: {
+      systemPrompt: [],
+      messages: [
+        { role: "user", content: `retained-droppable-${"a".repeat(60_000)}`, timestamp: 1 },
+        { role: "user", content: `${SUMMARY_PREFIX}\n\n${"s".repeat(60_000)}`, timestamp: 2 },
+        { role: "user", content: `latest-${"z".repeat(60_000)}`, timestamp: 3 },
+      ],
+    },
+    stream: true,
+    options: { reasoning: "low" },
+  };
+  const capabilities = { localToolsEnabled: false, solAvailable: false, proAvailable: false };
+  const compiled = compileChatGptWebPrompt(parsed, capabilities);
+  expect(compiled.trimmedResumeMessages).toBe(1);
+  expect(compiled.text).not.toContain("retained-droppable-");
+  const estimated = estimateCompiledChatGptWebInputTokens(compiled, CHATGPT_WEB_LUNA_MODEL_ID);
+  expect(estimated).toBeGreaterThan(28_000);
+  expect(() => assertChatGptWebInputWithinLimits(
+    estimated, estimated, CHATGPT_WEB_LUNA_MODEL_ID, "low", capabilities,
+  )).toThrow("protected payload");
 });
 
 test("Web compaction fails closed when its final instruction alone exceeds the transport budget", () => {
@@ -617,4 +729,36 @@ test("keeps large contexts intact in the inline text envelope", () => {
   expect(compiled.text).not.toContain(`<codex_context_attachment>`);
   expect(compiled.text).not.toContain("sha256");
   expect(compiled.text).not.toContain("SHA-256");
+});
+
+test("resumed Luna trim drops hundreds of messages in bulk within budget", () => {
+  const messages: CodexParsedRequest["context"]["messages"] = [
+    { role: "developer", content: "preserve-developer", timestamp: 0 },
+  ];
+  for (let index = 0; index < 300; index += 1) {
+    messages.push({
+      role: index % 2 ? "assistant" : "user",
+      content: index % 2
+        ? [{ type: "text", text: `history-${index} ${"word ".repeat(400)}` }]
+        : `history-${index} ${"word ".repeat(400)}`,
+      timestamp: index + 1,
+    } as never);
+  }
+  messages.push({ role: "user", content: "latest-request", timestamp: 999 });
+  const parsed: CodexParsedRequest = {
+    modelId: CHATGPT_WEB_LUNA_MODEL_ID,
+    context: { systemPrompt: ["preserve-system"], messages },
+    stream: true,
+    options: { reasoning: "low" },
+  };
+  const startedAt = performance.now();
+  const compiled = compileChatGptWebPrompt(
+    parsed, { localToolsEnabled: false, solAvailable: false, proAvailable: false });
+  expect(compiled.trimmedResumeMessages).toBeGreaterThan(200);
+  expect(compiled.text).toContain("latest-request");
+  expect(estimateCompiledChatGptWebInputTokens(compiled, CHATGPT_WEB_LUNA_MODEL_ID))
+    .toBeLessThanOrEqual(27_000);
+  // One-at-a-time rebuild/re-tokenize took >20s at this size; bulk trim is
+  // well under a second. Generous bound to stay non-flaky on slow CI.
+  expect(performance.now() - startedAt).toBeLessThan(5_000);
 });
