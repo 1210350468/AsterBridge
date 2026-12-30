@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { Page } from "playwright-core";
-import { CHATGPT_BROWSER_OBSERVATION_PROBE_TIMEOUT_MS, CHATGPT_COMPOSER_DOCUMENT_END_KEY, CHATGPT_MULTIPART_RESPONSE_DOM_GRACE_MS, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserObservationTimeoutError, ChatGptBrowserWorker, ChatGptPromptAttachmentIntegrityError, ChatGptSuspensionClock, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_PAGE_REBINDS, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinLimits, browserDiagnosticCheckpoint, browserDiagnosticIncludesScreenshot, browserStageTimeouts, chatGptFileAttachmentTimeoutMs, clickPickerTrigger, chatGptPhysicalTaskSurfacePlan, chatGptRetainedPageIsObservable, chatGptRetainedSurfaceEvictionCandidate, chatGptSendStageTimeoutMs, chatGptSubmissionEvidence, connectAfterClosingBrowserConnection, isChatGptTraceControl, redactChatGptUiDiagnostic, remainingStageBudgetMs, resolveBrowserConfig, resolveChatGptToolConfirmation, setChatGptThinkMode, setChatGptThinkModeViaMenuTrigger, stripChatGptTraceControlSuffix, throwIfChatGptLoggedOutSurface, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert, withChatGptBrowserObservationTimeout } from "../src/adapters/chatgpt-web/browser-worker";
+import { CHATGPT_BROWSER_OBSERVATION_PROBE_TIMEOUT_MS, CHATGPT_COMPOSER_DOCUMENT_END_KEY, CHATGPT_MULTIPART_RESPONSE_DOM_GRACE_MS, CHATGPT_PROMPT_INSERT_CHUNK_CHARS, ChatGptBrowserObservationTimeoutError, ChatGptBrowserWorker, ChatGptPromptAttachmentIntegrityError, ChatGptSuspensionClock, ChatGptTurnDomHealthTracker, ChatGptVisibleTraceTracker, MAX_CHATGPT_BROWSER_PAGE_REBINDS, MAX_CHATGPT_BROWSER_TABS, assertChatGptWebInputWithinLimits, browserDiagnosticCheckpoint, browserDiagnosticIncludesScreenshot, browserStageTimeouts, chatGptFileAttachmentTimeoutMs, clickPickerTrigger, chatGptPhysicalTaskSurfacePlan, chatGptRetainedPageIsObservable, chatGptRetainedSurfaceEvictionCandidate, chatGptSendStageTimeoutMs, chatGptSubmissionEvidence, connectAfterClosingBrowserConnection, collapseRepeatedStatusPhrase, isChatGptTraceControl, isGenericThinkingStatus, redactChatGptUiDiagnostic, remainingStageBudgetMs, resolveBrowserConfig, resolveChatGptToolConfirmation, setChatGptThinkMode, setChatGptThinkModeViaMenuTrigger, stripChatGptTraceControlSuffix, throwIfChatGptLoggedOutSurface, throwIfChatGptRateLimitDialog, throwIfChatGptSessionFailureAlert, throwIfChatGptTerminalErrorAlert, withChatGptBrowserObservationTimeout } from "../src/adapters/chatgpt-web/browser-worker";
 import { ChatGptWebAdapterError, chatGptStoppedThinkingError } from "../src/adapters/chatgpt-web/adapter-error";
 import { CHATGPT_STOPPED_THINKING_LABELS, isChatGptStoppedThinkingLabel } from "../src/adapters/chatgpt-web/ui-labels";
 import { CHATGPT_WEB_MODEL_ID } from "../src/adapters/chatgpt-web/model";
@@ -2745,12 +2745,12 @@ test("visible DOM trace interleaves statuses and explicit intermediate commentar
 
 test("visible DOM trace does not duplicate a phase after a transient DOM disappearance", () => {
   const tracker = new ChatGptVisibleTraceTracker(100);
-  expect(tracker.observe([{ kind: "status", text: "Thinking" }], false, 1_000)).toEqual([]);
-  expect(tracker.observe([{ kind: "status", text: "Thinking" }], false, 1_100)).toEqual([
-    { kind: "reasoning", text: "Thinking" },
+  expect(tracker.observe([{ kind: "status", text: "Inspecting evidence" }], false, 1_000)).toEqual([]);
+  expect(tracker.observe([{ kind: "status", text: "Inspecting evidence" }], false, 1_100)).toEqual([
+    { kind: "reasoning", text: "Inspecting evidence" },
   ]);
   expect(tracker.observe([], false, 1_150)).toEqual([]);
-  expect(tracker.observe([{ kind: "status", text: "Thinking" }], false, 1_300)).toEqual([]);
+  expect(tracker.observe([{ kind: "status", text: "Inspecting evidence" }], false, 1_300)).toEqual([]);
 });
 
 test("streaming commentary resumes by delta after a transient DOM disappearance", () => {
@@ -2872,6 +2872,44 @@ test("visible DOM trace waits out animated Pro fragments and appends genuine gro
     text: ", including validation",
     continuation: true,
   }]);
+});
+
+test("visible DOM trace suppresses generic Thinking labels Codex already renders", () => {
+  const tracker = new ChatGptVisibleTraceTracker(0);
+  for (const text of ["Thinking", "Thinking…", "Thinking...", "Thinking Thinking"]) {
+    expect(tracker.observe([{ kind: "status", text }], false)).toEqual([]);
+    expect(tracker.observe([{ kind: "commentary", text }], false)).toEqual([]);
+  }
+  expect(isGenericThinkingStatus("Thinking about the parser")).toBe(false);
+  expect(tracker.observe([{ kind: "status", text: "Thinking about the parser" }], false)).toEqual([
+    { kind: "reasoning", text: "Thinking about the parser" },
+  ]);
+});
+
+test("visible DOM trace dedupes identical consecutive statuses across slots and kinds", () => {
+  const tracker = new ChatGptVisibleTraceTracker(0);
+  expect(tracker.observe([
+    { kind: "status", text: "Executing command" },
+    { kind: "status", text: "Executing command" },
+    { kind: "commentary", text: "Executing command" },
+  ], false)).toEqual([{ kind: "reasoning", text: "Executing command" }]);
+  expect(tracker.observe([{ kind: "status", text: "Reading output" }], false)).toEqual([
+    { kind: "reasoning", text: "Reading output" },
+  ]);
+  // A repeat after different content is a new status, not a duplicate.
+  expect(tracker.observe([{ kind: "status", text: "Executing command" }], false)).toEqual([
+    { kind: "reasoning", text: "Executing command" },
+  ]);
+});
+
+test("visible DOM trace collapses a status phrase repeated within one line", () => {
+  expect(collapseRepeatedStatusPhrase("Executing command Executing command")).toBe("Executing command");
+  expect(collapseRepeatedStatusPhrase("Reading file Reading file")).toBe("Reading file");
+  expect(collapseRepeatedStatusPhrase("Executing command now")).toBe("Executing command now");
+  const tracker = new ChatGptVisibleTraceTracker(0);
+  expect(tracker.observe([{ kind: "status", text: "Executing command Executing command" }], false)).toEqual([
+    { kind: "reasoning", text: "Executing command" },
+  ]);
 });
 
 test("trace parsing excludes the Answer now UI control", () => {

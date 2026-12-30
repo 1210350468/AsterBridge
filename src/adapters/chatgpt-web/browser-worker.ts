@@ -2345,10 +2345,39 @@ const absentResponseDomSnapshot = (): ChatGptResponseDomSnapshot => ({
   traceBlocks: [],
 });
 
+/**
+ * Generic ChatGPT status labels that carry no information beyond Codex's own
+ * "Thinking" reasoning header. Emitting one as a reasoning summary renders
+ * "Thinking Thinking" in Codex. Covers ellipsis variants and the doubled
+ * label produced when nested status elements concatenate.
+ */
+export function isGenericThinkingStatus(text: string): boolean {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  return /^thinking(?:[.…]+)?(?: thinking(?:[.…]+)?)*$/i.test(normalized);
+}
+
+/**
+ * Collapse a status line that is the same phrase twice ("Executing command
+ * Executing command"), produced when a status root's title and detail
+ * elements carry identical text and concatenate. Only exact halves collapse.
+ */
+export function collapseRepeatedStatusPhrase(text: string): string {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  const words = normalized.split(" ");
+  if (words.length >= 2 && words.length % 2 === 0) {
+    const half = words.length / 2;
+    if (words.slice(0, half).join(" ") === words.slice(half).join(" ")) {
+      return words.slice(0, half).join(" ");
+    }
+  }
+  return normalized;
+}
+
 /** Convert the public ChatGPT turn DOM into append-only Codex reasoning summaries. */
 export class ChatGptVisibleTraceTracker {
   private readonly emittedTrace = new Map<string, string>();
   private readonly traceCandidates = new Map<string, { text: string; changedAt: number }>();
+  private lastEmitted: { kind: ChatGptVisibleTraceEvent["kind"]; text: string } | undefined;
 
   constructor(private readonly traceStabilityMs = 250) {}
 
@@ -2369,8 +2398,11 @@ export class ChatGptVisibleTraceTracker {
         .join("\n")
         .replace(/\n{3,}/g, "\n\n")
         .trim();
-      const text = block.kind === "status" ? stripped.replace(/\s+/g, " ") : stripped;
+      const text = block.kind === "status" ? collapseRepeatedStatusPhrase(stripped) : stripped;
       if (!text) continue;
+      // Codex already renders a generic "Thinking" header for reasoning items;
+      // a summary carrying only that label doubles it ("Thinking Thinking").
+      if (isGenericThinkingStatus(text)) continue;
       let candidate = this.traceCandidates.get(slot);
       if (!candidate || candidate.text !== text) {
         candidate = { text, changedAt: now };
@@ -2389,9 +2421,18 @@ export class ChatGptVisibleTraceTracker {
       const kind = block.kind === "commentary" ? "commentary" : "reasoning";
 
       if (previous && text.startsWith(previous)) {
-        output.push({ kind, text: text.slice(previous.length), continuation: true });
+        const delta = text.slice(previous.length);
+        output.push({ kind, text: delta, continuation: true });
+        this.lastEmitted = { kind, text: delta };
       } else {
+        // The same status can surface in two DOM slots (title + detail, or a
+        // status root and its commentary twin), which previously emitted the
+        // identical line twice ("Executing command Executing command").
+        // Suppress an exact repeat of the immediately preceding emission;
+        // a later repeat after different content still emits.
+        if (this.lastEmitted?.text === text) continue;
         output.push({ kind, text });
+        this.lastEmitted = { kind, text };
       }
     }
     return output;
@@ -2401,7 +2442,7 @@ export class ChatGptVisibleTraceTracker {
 export function isChatGptTraceControl(block: ChatGptVisibleTraceBlock): boolean {
   if (block.kind !== "status") return false;
   const text = block.text.replace(/\s+/g, " ").trim();
-  return block.uiControl === true || text === "Answer now" || text === "Thinking";
+  return block.uiControl === true || text === "Answer now" || isGenericThinkingStatus(text);
 }
 
 export function stripChatGptTraceControlSuffix(block: ChatGptVisibleTraceBlock): ChatGptVisibleTraceBlock {
